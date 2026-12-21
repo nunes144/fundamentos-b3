@@ -10,10 +10,12 @@
 
 3. Número de ações em circulação (tabela acoes_em_circulacao): total menos tesouraria, por balanço.
    A investigação da etapa anterior mostrou que a unidade (ações ou milhares de ações) NÃO segue a escala do
-   balanço. A regra adotada, para cada balanço:
+   balanço, e que a mesma empresa pode mudar de formato (o Banestes passou de milhares para unidades em 2026).
+   A regra adotada, para cada balanço:
      - calcula o P/VP no fim do período nas duas hipóteses; como elas diferem 1.000 vezes e a faixa
        plausível (0,1 a 20) cobre só 200 vezes, no máximo uma cai na faixa: essa é a unidade do balanço;
-     - se nenhuma cai, usa a unidade mais comum da própria empresa nos outros balanços;
+     - se nenhuma cai (em geral, a ação não negociou perto da data), usa a unidade do balanço decidido
+       mais recente ANTERIOR da mesma empresa; se não houver, a do balanço decidido seguinte;
      - se a empresa não tem nenhum balanço decidido, o balanço fica sem número de ações.
    É uma decisão sobre o formato do dado (mil ou unidade), não sobre o seu valor.
 
@@ -24,6 +26,10 @@
      ROE = lucro 12m / patrimônio líquido       margens EBIT e líquida = EBIT ou lucro / receita 12m
      dívida líquida / patrimônio = (empréstimos de curto e longo prazo - caixa) / patrimônio
    Os múltiplos só são calculados com denominador positivo (P/L de empresa com prejuízo não faz sentido).
+   Em bancos e outras financeiras (plano_financeiro) não existe dívida líquida nem EBIT no sentido usual:
+   dívida líquida, EV/EBIT, margem EBIT e dívida líquida / patrimônio ficam vazios.
+
+   Volumes são somados em DECIMAL (exato), para o resultado não variar entre execuções.
 
 5. Teste "não olhar o futuro": remonta a Fase 4 e os preços só com o que existia em cada data e compara.
 
@@ -69,7 +75,8 @@ TABELAS = [
     """
     CREATE OR REPLACE TABLE precos_classe AS
     SELECT a.cnpj, c.data, a.classe,
-           arg_max(c.preco_fechamento, c.volume) AS preco, SUM(c.volume) AS volume
+           arg_max(c.preco_fechamento, c.volume) AS preco,
+           CAST(SUM(CAST(c.volume AS DECIMAL(20, 2))) AS DOUBLE) AS volume
     FROM acoes AS a JOIN cotacoes AS c USING (ticker)
     WHERE a.classe IN ('ON', 'PN')
     GROUP BY ALL
@@ -108,19 +115,25 @@ TABELAS = [
                END AS fator_balanco
         FROM teste
     ),
-    por_empresa AS (
-        SELECT cnpj, mode(fator_balanco) AS fator_empresa FROM por_balanco
-        WHERE fator_balanco IS NOT NULL GROUP BY cnpj
+    vizinhos AS (
+        SELECT *,
+               last_value(fator_balanco IGNORE NULLS) OVER (
+                   PARTITION BY cnpj ORDER BY data_referencia, tipo
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS fator_anterior,
+               first_value(fator_balanco IGNORE NULLS) OVER (
+                   PARTITION BY cnpj ORDER BY data_referencia, tipo
+                   ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS fator_seguinte
+        FROM por_balanco
     )
-    SELECT b.tipo, b.cnpj, b.data_referencia, b.disp_normal, b.disp_conservadora, b.escala,
-           b.on_informadas, b.pn_informadas, b.pvp_se_unidades,
-           coalesce(b.fator_balanco, e.fator_empresa) AS fator,
-           CASE WHEN b.fator_balanco IS NOT NULL THEN 'P/VP do balanço'
-                WHEN e.fator_empresa IS NOT NULL THEN 'unidade mais comum da empresa' END AS origem_fator,
-           b.on_informadas * coalesce(b.fator_balanco, e.fator_empresa) AS acoes_on,
-           b.pn_informadas * coalesce(b.fator_balanco, e.fator_empresa) AS acoes_pn
-    FROM por_balanco AS b
-    LEFT JOIN por_empresa AS e USING (cnpj)
+    SELECT tipo, cnpj, data_referencia, disp_normal, disp_conservadora, escala,
+           on_informadas, pn_informadas, pvp_se_unidades,
+           coalesce(fator_balanco, fator_anterior, fator_seguinte) AS fator,
+           CASE WHEN fator_balanco IS NOT NULL THEN 'P/VP do balanço'
+                WHEN fator_anterior IS NOT NULL THEN 'balanço anterior da empresa'
+                WHEN fator_seguinte IS NOT NULL THEN 'balanço seguinte da empresa' END AS origem_fator,
+           on_informadas * coalesce(fator_balanco, fator_anterior, fator_seguinte) AS acoes_on,
+           pn_informadas * coalesce(fator_balanco, fator_anterior, fator_seguinte) AS acoes_pn
+    FROM vizinhos
     """,
 ]
 
@@ -141,7 +154,7 @@ CONSULTA = f"""
         GROUP BY cnpj, classe
     ),
     liquidez AS (
-        SELECT cnpj, SUM(volume) / COUNT(DISTINCT data) AS volume_medio_diario
+        SELECT cnpj, CAST(SUM(CAST(volume AS DECIMAL(20, 2))) / COUNT(DISTINCT data) AS DOUBLE) AS volume_medio_diario
         FROM {{e}}.precos_classe
         WHERE data <= data_corte AND data > CAST(data_corte AS DATE) - INTERVAL {DIAS_LIQUIDEZ} DAY
         GROUP BY cnpj
@@ -150,7 +163,9 @@ CONSULTA = f"""
         SELECT k.*, q.data_referencia AS data_acoes, q.acoes_on, q.acoes_pn,
                pon.preco AS preco_on, ppn.preco AS preco_pn, l.volume_medio_diario,
                q.acoes_on * coalesce(pon.preco, ppn.preco) + q.acoes_pn * coalesce(ppn.preco, pon.preco) AS valor_mercado,
-               coalesce(k.emprestimos_cp, 0) + coalesce(k.emprestimos_lp, 0) - coalesce(k.caixa, 0) AS divida_liquida
+               CASE WHEN NOT k.plano_financeiro
+                    THEN coalesce(k.emprestimos_cp, 0) + coalesce(k.emprestimos_lp, 0) - coalesce(k.caixa, 0)
+               END AS divida_liquida
         FROM k
         JOIN quantidade AS q USING (cnpj)
         LEFT JOIN precos AS pon ON pon.cnpj = k.cnpj AND pon.classe = 'ON'
@@ -163,7 +178,7 @@ CONSULTA = f"""
            CASE WHEN patrimonio_liquido > 0 THEN valor_mercado / patrimonio_liquido END AS pvp,
            CASE WHEN ebit_12m > 0 THEN (valor_mercado + divida_liquida) / ebit_12m END AS ev_ebit,
            CASE WHEN patrimonio_liquido > 0 THEN lucro_12m / patrimonio_liquido END AS roe,
-           CASE WHEN receita_12m > 0 THEN ebit_12m / receita_12m END AS margem_ebit,
+           CASE WHEN receita_12m > 0 AND NOT plano_financeiro THEN ebit_12m / receita_12m END AS margem_ebit,
            CASE WHEN receita_12m > 0 THEN lucro_12m / receita_12m END AS margem_liquida,
            CASE WHEN patrimonio_liquido > 0 THEN divida_liquida / patrimonio_liquido END AS divida_liquida_pl
     FROM base
@@ -244,10 +259,26 @@ def main():
         FROM indicadores_em(DATE '2025-12-30', 'normal') WHERE empresa ILIKE '%EMBRAER%'
     """)
 
+    mostrar(banco, "4b. Bancos em 30/11/2026 (plano de contas financeiro)", """
+        SELECT left(empresa, 30) AS empresa, round(valor_mercado / 1e9, 1) AS valor_mercado_bi,
+               round(patrimonio_liquido / 1e9, 1) AS pl_bi, round(pl, 1) AS pl, round(pvp, 2) AS pvp,
+               round(roe, 3) AS roe, ev_ebit
+        FROM indicadores_em(DATE '2026-11-30', 'normal') WHERE plano_financeiro
+        ORDER BY valor_mercado DESC LIMIT 8
+    """)
+
     mostrar(banco, "5. As 10 maiores empresas por valor de mercado em 30/11/2026", """
         SELECT empresa, round(valor_mercado / 1e9, 1) AS valor_mercado_bi, round(pl, 1) AS pl,
                round(pvp, 2) AS pvp, round(roe, 3) AS roe, round(volume_medio_diario / 1e6, 1) AS volume_dia_mi
         FROM indicadores_em(DATE '2026-11-30', 'normal') ORDER BY valor_mercado DESC LIMIT 10
+    """)
+
+    mostrar(banco, "5b. Auditoria: P/VP acima de 30 em 30/11/2026 (possível erro de unidade)", """
+        SELECT left(empresa, 30) AS empresa, data_acoes, round(acoes_on / 1e6, 1) AS acoes_on_mi,
+               round(acoes_pn / 1e6, 1) AS acoes_pn_mi, preco_on, preco_pn,
+               round(valor_mercado / 1e9, 2) AS valor_mercado_bi, round(patrimonio_liquido / 1e6, 1) AS pl_mi,
+               round(pvp, 1) AS pvp, round(volume_medio_diario / 1e6, 2) AS volume_dia_mi
+        FROM indicadores_em(DATE '2026-11-30', 'normal') WHERE pvp > 30 ORDER BY pvp DESC
     """)
 
     mostrar(banco, "6. Universo e indicadores típicos (medianas) no começo de cada ano", """

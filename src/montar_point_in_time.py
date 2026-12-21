@@ -8,10 +8,15 @@ disponibilidade: os balanços aprovados na Fase 3 (os reprovados ficam de fora),
       números que só foram conhecidos mais tarde);
     - regra 'conservadora': a data da última versão (nunca olha o futuro, mas atrasa os corrigidos).
 saldos: a "foto" de cada balanço: ativo total, caixa, empréstimos e patrimônio líquido.
-trimestres: receita, resultado operacional (EBIT) e lucro de cada trimestre, separados a partir dos
+  O patrimônio líquido é a conta de nível 2 do passivo chamada "Patrimônio Líquido": é a 2.03 nas
+  empresas comuns, mas 2.05, 2.07 ou 2.08 em bancos e outras financeiras. Quando não é a 2.03, o
+  balanço segue o plano de contas de instituição financeira (plano_financeiro = true); nele as contas de
+  empréstimos têm outro significado e ficam vazias.
+trimestres: receita (3.01), resultado operacional (EBIT, 3.05) e lucro de cada trimestre, separados a partir dos
   valores acumulados no ano: 1º tri = acumulado de março; 2º = junho - março; 3º = setembro - junho;
   4º = ano (DFP) - setembro. Cada trimestre vale a partir da data em que o último documento usado na
-  conta ficou público.
+  conta ficou público. O lucro é a conta de nível 2 da DRE chamada "Lucro/Prejuízo ... do Período": é a
+  3.11 nas empresas comuns e, por exemplo, a 3.09 nos bancos; fica guardado com o código padrão 3.11.
 
 conhecido_em(data, regra): para cada empresa, o último balanço já divulgado até a data e a soma dos
   últimos 4 trimestres (receita, EBIT e lucro dos 12 meses), só com o que estava público. Empresas cujo
@@ -20,8 +25,12 @@ conhecido_em(data, regra): para cada empresa, o último balanço já divulgado a
 Teste "não olhar o futuro": para várias datas e as duas regras, apaga tudo o que foi divulgado depois da
 data, remonta as tabelas só com o que sobrou e confere se a resposta de conhecido_em é idêntica.
 
-As contas usadas (1, 1.01.01, 2.01.04, 2.02.01, 2.03, 3.01, 3.05, 3.11) seguem o plano de contas da CVM
-para empresas não financeiras; em bancos e seguradoras algumas têm outro significado.
+As contas usadas (1, 1.01.01, 2.01.04, 2.02.01, 3.01, 3.05) seguem o plano de contas da CVM para empresas
+não financeiras; nos bancos, 3.01 é a receita de intermediação financeira e 3.05 o resultado antes dos
+tributos (não é EBIT).
+
+As somas de 12 meses são feitas em DECIMAL (exato): somar números com casas decimais em ponto flutuante,
+em paralelo, pode dar resultados que diferem na 15ª casa de uma execução para outra.
 
 Uso:
     python src/montar_point_in_time.py
@@ -47,27 +56,51 @@ MONTAR = [
     """,
     """
     CREATE OR REPLACE TABLE {e}.saldos AS
-    SELECT d.tipo, d.cnpj, d.empresa, d.data_referencia, d.disp_normal, d.disp_conservadora,
-           MAX(CASE WHEN c.demonstracao = 'BPA' AND c.conta = '1'       THEN c.valor END) AS ativo_total,
-           MAX(CASE WHEN c.demonstracao = 'BPA' AND c.conta = '1.01.01' THEN c.valor END) AS caixa,
-           MAX(CASE WHEN c.demonstracao = 'BPP' AND c.conta = '2.01.04' THEN c.valor END) AS emprestimos_cp,
-           MAX(CASE WHEN c.demonstracao = 'BPP' AND c.conta = '2.02.01' THEN c.valor END) AS emprestimos_lp,
-           MAX(CASE WHEN c.demonstracao = 'BPP' AND c.conta = '2.03'    THEN c.valor END) AS patrimonio_liquido
-    FROM {e}.disponibilidade AS d
-    JOIN main.contas AS c USING (tipo, cnpj, data_referencia)
-    WHERE c.conta IN ('1', '1.01.01', '2.01.04', '2.02.01', '2.03') AND c.demonstracao IN ('BPA', 'BPP')
-    GROUP BY ALL
+    WITH contas_balanco AS (
+        SELECT d.tipo, d.cnpj, d.empresa, d.data_referencia, d.disp_normal, d.disp_conservadora,
+               MAX(CASE WHEN c.demonstracao = 'BPA' AND c.conta = '1'       THEN c.valor END) AS ativo_total,
+               MAX(CASE WHEN c.demonstracao = 'BPA' AND c.conta = '1.01.01' THEN c.valor END) AS caixa,
+               MAX(CASE WHEN c.demonstracao = 'BPP' AND c.conta = '2.01.04' THEN c.valor END) AS emprestimos_cp,
+               MAX(CASE WHEN c.demonstracao = 'BPP' AND c.conta = '2.02.01' THEN c.valor END) AS emprestimos_lp,
+               arg_min(c.valor, c.conta) FILTER (WHERE c.demonstracao = 'BPP' AND c.conta <> '2.01.04'
+                                                    AND c.conta <> '2.02.01') AS patrimonio_liquido,
+               MIN(c.conta) FILTER (WHERE c.demonstracao = 'BPP' AND c.conta <> '2.01.04'
+                                       AND c.conta <> '2.02.01') AS conta_pl
+        FROM {e}.disponibilidade AS d
+        JOIN main.contas AS c USING (tipo, cnpj, data_referencia)
+        WHERE (c.demonstracao = 'BPA' AND c.conta IN ('1', '1.01.01'))
+           OR (c.demonstracao = 'BPP' AND c.conta IN ('2.01.04', '2.02.01'))
+           OR (c.demonstracao = 'BPP' AND regexp_matches(c.conta, '^2\\.[0-9]{{2}}$')
+               AND c.descricao ILIKE '%patrim%nio%l%quido%')
+        GROUP BY ALL
+    )
+    SELECT tipo, cnpj, empresa, data_referencia, disp_normal, disp_conservadora, ativo_total, caixa,
+           CASE WHEN conta_pl = '2.03' THEN emprestimos_cp END AS emprestimos_cp,
+           CASE WHEN conta_pl = '2.03' THEN emprestimos_lp END AS emprestimos_lp,
+           patrimonio_liquido, conta_pl,
+           conta_pl IS NOT NULL AND conta_pl <> '2.03' AS plano_financeiro
+    FROM contas_balanco
     """,
     """
     CREATE OR REPLACE TABLE {e}.acumulados AS
-    SELECT d.cnpj, c.data_fim, c.conta, c.valor, d.disp_normal, d.disp_conservadora
-    FROM {e}.disponibilidade AS d
-    JOIN main.contas AS c USING (tipo, cnpj, data_referencia)
-    WHERE c.demonstracao = 'DRE' AND c.conta IN ('3.01', '3.05', '3.11')
-      AND c.data_fim = c.data_referencia
-      AND c.data_inicio = make_date(year(c.data_fim), 1, 1)
-      AND month(c.data_fim) IN (3, 6, 9, 12) AND c.data_fim = last_day(c.data_fim)
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY d.cnpj, c.data_fim, c.conta ORDER BY d.tipo) = 1
+    WITH dre AS (
+        SELECT d.cnpj, d.tipo, c.data_fim, c.conta AS conta_original,
+               CASE WHEN c.conta IN ('3.01', '3.05') THEN c.conta ELSE '3.11' END AS conta,
+               CAST(c.valor AS DECIMAL(38, 4)) AS valor, d.disp_normal, d.disp_conservadora
+        FROM {e}.disponibilidade AS d
+        JOIN main.contas AS c USING (tipo, cnpj, data_referencia)
+        WHERE c.demonstracao = 'DRE'
+          AND (c.conta IN ('3.01', '3.05')
+               OR (regexp_matches(c.conta, '^3\\.[0-9]{{2}}$') AND c.descricao ILIKE '%lucro%'
+                   AND c.descricao ILIKE '%per%odo%' AND c.descricao NOT ILIKE '%por a%'))
+          AND c.data_fim = c.data_referencia
+          AND c.data_inicio = make_date(year(c.data_fim), 1, 1)
+          AND month(c.data_fim) IN (3, 6, 9, 12) AND c.data_fim = last_day(c.data_fim)
+    )
+    SELECT cnpj, data_fim, conta, conta_original, valor, disp_normal, disp_conservadora
+    FROM dre
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY cnpj, data_fim, conta
+                               ORDER BY tipo, conta_original = '3.11' DESC, conta_original DESC) = 1
     """,
     """
     CREATE OR REPLACE TABLE {e}.trimestres AS
@@ -113,11 +146,11 @@ MONTAR = [
         GROUP BY u.cnpj, u.ultimo_trimestre
     )
     SELECT b.cnpj, b.empresa, b.tipo AS tipo_balanco, b.data_referencia AS data_balanco, b.divulgado_em,
-           b.ativo_total, b.caixa, b.emprestimos_cp, b.emprestimos_lp, b.patrimonio_liquido,
+           b.plano_financeiro, b.ativo_total, b.caixa, b.emprestimos_cp, b.emprestimos_lp, b.patrimonio_liquido,
            d.ultimo_trimestre,
-           CASE WHEN d.n_receita = 4 THEN d.receita END AS receita_12m,
-           CASE WHEN d.n_ebit = 4 THEN d.ebit END AS ebit_12m,
-           CASE WHEN d.n_lucro = 4 THEN d.lucro END AS lucro_12m
+           CASE WHEN d.n_receita = 4 THEN CAST(d.receita AS DOUBLE) END AS receita_12m,
+           CASE WHEN d.n_ebit = 4 THEN CAST(d.ebit AS DOUBLE) END AS ebit_12m,
+           CASE WHEN d.n_lucro = 4 THEN CAST(d.lucro AS DOUBLE) END AS lucro_12m
     FROM ultimo_balanco AS b
     LEFT JOIN doze_meses AS d USING (cnpj)
     WHERE b.data_referencia > CAST(data_corte AS DATE) - INTERVAL {meses} MONTH
@@ -199,7 +232,25 @@ def main():
         ORDER BY ano
     """)
 
-    mostrar(banco, "4. Normal x conservadora em 30/06/2020: quantas empresas mudam de número", """
+    mostrar(banco, "4. Onde está o patrimônio líquido e o lucro (plano de contas comum x financeiro)", """
+        SELECT 'patrimônio líquido' AS item, conta_pl AS conta, COUNT(*) AS balancos, COUNT(DISTINCT cnpj) AS empresas
+        FROM saldos GROUP BY conta_pl
+        UNION ALL
+        SELECT 'lucro do período', conta_original, COUNT(*), COUNT(DISTINCT cnpj)
+        FROM acumulados WHERE conta = '3.11' GROUP BY conta_original
+        ORDER BY item, balancos DESC
+    """)
+
+    mostrar(banco, "5. Os bancos no fim de novembro de 2026 (R$ bilhões)", """
+        SELECT left(empresa, 30) AS empresa, plano_financeiro, data_balanco, ROUND(patrimonio_liquido / 1e9, 1) AS pl_bi,
+               ROUND(lucro_12m / 1e9, 1) AS lucro_12m_bi, ROUND(lucro_12m / patrimonio_liquido, 3) AS roe
+        FROM conhecido_em(DATE '2026-11-30', 'normal')
+        WHERE empresa ILIKE 'ITAU UNIBANCO HOLDING%' OR empresa ILIKE 'BCO BRADESCO%'
+           OR empresa ILIKE 'BANCO SANTANDER%' OR empresa ILIKE 'BCO BRASIL%' OR empresa ILIKE 'BANESTES%'
+        ORDER BY pl_bi DESC
+    """)
+
+    mostrar(banco, "6. Normal x conservadora em 30/06/2020: quantas empresas mudam de número", """
         SELECT COUNT(*) AS empresas,
                COUNT(*) FILTER (WHERE n.data_balanco IS DISTINCT FROM c.data_balanco) AS balanco_diferente,
                COUNT(*) FILTER (WHERE n.lucro_12m IS DISTINCT FROM c.lucro_12m) AS lucro_12m_diferente
