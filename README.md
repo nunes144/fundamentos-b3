@@ -34,7 +34,7 @@ contábil. Por isso, um banco de dados.
 | 1 | Baixar os balanços da CVM (DFP e ITR, 2010 em diante), criar o banco e explorar os documentos | feita |
 | 2 | Carregar as demonstrações (balanço, resultado, caixa) em tabelas organizadas | feita |
 | 3 | Conferências de qualidade dos dados | feita |
-| 4 | Consultas "point-in-time": o que se sabia em cada data | |
+| 4 | Consultas "point-in-time": o que se sabia em cada data | feita |
 | 5 | Indicadores (margem, ROE, endividamento) e múltiplos com os preços da B3 | |
 | 6 | Backtest de estratégias (valor, qualidade) sem viés de sobrevivência | |
 | 7 | Consultas e painel para o analista | |
@@ -132,3 +132,59 @@ valores diferentes). A carga passou a guardar uma cópia só, e o teste passou a
 Os erros restantes são reais: passivo total informado como zero (BR Partners, CESP), balanço "entregue"
 antes do fim do trimestre (Athena Saúde) e, sobretudo, securitizadoras e holdings sem ações na bolsa, que
 saem de qualquer forma no filtro da Fase 5.
+
+## Fase 4: a "máquina do tempo" (point-in-time)
+
+```powershell
+python src/montar_point_in_time.py    # tabelas e consulta conhecido_em, com o teste de não olhar o futuro
+```
+
+A consulta `conhecido_em(data, regra)` devolve, para cada empresa, **só o que estava público na data**: o
+último balanço divulgado (ativo total, caixa, empréstimos, patrimônio líquido) e a receita, o EBIT e o lucro
+dos **últimos 12 meses**. Exemplo de uso em SQL:
+
+```sql
+SELECT empresa, receita_12m, lucro_12m, patrimonio_liquido
+FROM conhecido_em(DATE '2020-02-01', 'normal')
+ORDER BY receita_12m DESC
+LIMIT 10;
+```
+
+**Como funciona.**
+- **Trimestres a partir do acumulado.** Os balanços trimestrais informam o resultado acumulado no ano; o
+  código separa cada trimestre (2º = junho − março, 4º = ano − setembro) e soma os 4 últimos. Cada
+  trimestre só vale a partir da data em que o último documento usado na conta ficou público.
+- **Duas regras de versão:** `normal` (o número vale a partir da 1ª versão do balanço) e `conservadora` (só a
+  partir da última versão, cujos números temos).
+- **Só balanços aprovados na Fase 3**, e empresas cujo último balanço tem mais de 15 meses saem da consulta
+  (pararam de divulgar): elas aparecem enquanto existiam e somem depois.
+- **Teste automático de não olhar o futuro:** para 5 datas e as 2 regras, o código apaga tudo o que foi
+  divulgado depois da data, remonta as tabelas só com o que sobrou e confere que a resposta é idêntica.
+  **Resultado: 10 de 10 OK.**
+
+**O que a máquina do tempo mostra.**
+
+- **Embraer, antes e depois do balanço anual de 2024** (divulgado em 27/02/2025): em 20/02/2025, o último
+  balanço conhecido era o de setembro de 2024, com receita de 12 meses de R$ 31,4 bilhões e lucro de
+  R$ 2,7 bilhões; em 06/03/2025, já era o de dezembro, com receita de R$ 35,4 bilhões e lucro de
+  R$ 1,9 bilhão. Um teste que usasse o balanço de dezembro já em fevereiro estaria olhando o futuro.
+- **O viés de sobrevivência, ano a ano:** das 675 empresas com balanço conhecido em janeiro de 2012,
+  **324 (48%) já não divulgam hoje**; em 2016, 251 de 642 (39%).
+
+| Início de | Empresas conhecidas | Com receita de 12 meses | Já não divulgam hoje |
+|---|---|---|---|
+| 2012 | 675 | 0 | 324 |
+| 2014 | 655 | 614 | 286 |
+| 2016 | 642 | 606 | 251 |
+| 2018 | 620 | 584 | 206 |
+| 2020 | 627 | 583 | 184 |
+| 2022 | 754 | 625 | 176 |
+| 2024 | 733 | 688 | 103 |
+| 2026 | 715 | 678 | 33 |
+
+  Em janeiro de 2012 ainda não há 12 meses completos, provavelmente porque os dados abertos não trazem os
+  balanços trimestrais de 2010 (são 33 arquivos de índice, e não 34): sem o acumulado até setembro de 2010,
+  o 4º trimestre de 2010 não pode ser separado. Os testes de estratégia começam em 2013.
+- **Normal × conservadora** em 30/06/2020: de 627 empresas, 25 têm um balanço diferente como "último
+  conhecido" e 36 têm lucro de 12 meses diferente (6%). É o tamanho do efeito das correções tardias, que
+  será medido no backtest.
