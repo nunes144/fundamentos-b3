@@ -14,7 +14,8 @@ contas: uma linha por número de cada balanço, por exemplo "receita da empresa 
   - data_inicio e data_fim: o período do número (na DRE do ITR há o trimestre e o acumulado do ano);
   - valor: sempre em reais (a CVM informa alguns balanços em milhares; o código converte).
 Só entra o exercício atual de cada balanço ("ÚLTIMO"); a coluna de comparação com o ano anterior
-("PENÚLTIMO") é descartada, porque o mesmo número já vem no balanço do ano anterior.
+("PENÚLTIMO") é descartada, porque o mesmo número já vem no balanço do ano anterior. Linhas repetidas
+idênticas (há arquivos com a mesma demonstração copiada várias vezes) entram uma vez só.
 
 Precisa dos CSV padronizados em UTF-8 (python src/baixar_cvm.py) e da tabela documentos, criada na
 Fase 1 (python src/explorar_cvm.py).
@@ -36,14 +37,18 @@ def ler_demonstracoes(escopo):
     """Trecho de SQL que lê, de uma vez, todos os arquivos de um escopo (con ou ind), de todos os anos.
 
     A CVM não usa aspas para delimitar os campos; uma descrição como '"Swaps" não realizados' tem aspas que
-    fazem parte do texto. Por isso quote='' e escape='': as aspas são lidas como letras comuns."""
+    fazem parte do texto. Por isso quote='' e escape='': as aspas são lidas como letras comuns.
+
+    Alguns arquivos repetem a mesma demonstração inteira (até 4 cópias idênticas de cada linha). O DISTINCT
+    guarda uma cópia só; linhas da mesma conta com valores diferentes continuam todas e são apontadas pelo
+    teste de duplicados da Fase 3."""
     arquivos = [f"{PASTA}/*/*/*_cia_aberta_{d}_{escopo}_*.csv" for d in DEMONSTRACOES]
     arquivos = [padrao for padrao in arquivos if glob.glob(padrao)]   # ignora demonstrações sem arquivo
     # O balanço patrimonial é uma foto de um dia: só a DRE e o fluxo de caixa têm data de início.
     tem_inicio = any("_BP" not in padrao for padrao in arquivos)
     data_inicio = "TRY_CAST(DT_INI_EXERC AS DATE)" if tem_inicio else "CAST(NULL AS DATE)"
     return f"""
-        SELECT
+        SELECT DISTINCT
             CASE WHEN filename LIKE '%dfp_cia_aberta%' THEN 'DFP' ELSE 'ITR' END   AS tipo,
             CNPJ_CIA                                                             AS cnpj,
             CAST(DT_REFER AS DATE)                                               AS data_referencia,

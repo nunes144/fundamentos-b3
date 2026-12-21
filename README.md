@@ -33,7 +33,7 @@ contábil. Por isso, um banco de dados.
 |---|---|---|
 | 1 | Baixar os balanços da CVM (DFP e ITR, 2010 em diante), criar o banco e explorar os documentos | feita |
 | 2 | Carregar as demonstrações (balanço, resultado, caixa) em tabelas organizadas | feita |
-| 3 | Conferências de qualidade dos dados | |
+| 3 | Conferências de qualidade dos dados | feita |
 | 4 | Consultas "point-in-time": o que se sabia em cada data | |
 | 5 | Indicadores (margem, ROE, endividamento) e múltiplos com os preços da B3 | |
 | 6 | Backtest de estratégias (valor, qualidade) sem viés de sobrevivência | |
@@ -82,12 +82,14 @@ python src/carregar_demonstracoes.py   # cria as tabelas balancos e contas (cerc
 |---|---|---|
 | `documentos` | versão de balanço entregue à CVM (Fase 1) | — |
 | `balancos` | balanço (empresa + anual/trimestral + data), com a data da 1ª e da última versão | 42.846 |
-| `contas` | número de um balanço (ex.: receita da empresa X no 2º tri de 2023), em reais | 11,4 milhões |
+| `contas` | número de um balanço (ex.: receita da empresa X no 2º tri de 2023), em reais | 11,38 milhões |
 
 **Decisões.** Usa o balanço consolidado (a empresa com as controladas); o individual entra só quando não há
 consolidado. Todos os valores em reais (a CVM informa parte deles em milhares). Só entra o exercício atual
 de cada balanço: a coluna de comparação com o ano anterior é descartada, porque o mesmo número já vem no
-balanço anterior. Na DRE trimestral ficam o trimestre e o acumulado do ano, com as datas de início e fim.
+balanço anterior. Na DRE trimestral ficam o trimestre e o acumulado do ano, com as datas de início e fim. Linhas
+repetidas idênticas entram uma vez só: alguns arquivos da CVM trazem a mesma demonstração copiada até 4
+vezes (cerca de 30 mil linhas, concentradas em 2022 a 2024).
 
 **Conferências.**
 - 99,99% dos balanços do índice têm números carregados (faltam 5 de 42.846).
@@ -98,3 +100,35 @@ balanço anterior. Na DRE trimestral ficam o trimestre e o acumulado do ano, com
   Para esses, o número que temos pode não ser o que o mercado viu na época.
 - Exemplo, Embraer em 2025 (R$ milhões): ativo total 71.092; patrimônio líquido 20.975; receita 41.883;
   resultado antes do financeiro e dos tributos 3.348; lucro 1.992.
+
+## Fase 3: qualidade dos dados
+
+```powershell
+python src/conferir_qualidade.py      # cria a tabela problemas (menos de 1 minuto)
+python src/investigar_duplicados.py   # investigação: de onde vêm os números repetidos
+```
+
+Cada balanço passa por 8 testes em SQL. Um **erro** tira o balanço das fases seguintes; um **aviso** fica
+registrado, mas o balanço é usado.
+
+| Teste | Gravidade | Balanços |
+|---|---|---|
+| A mesma conta aparece com valores diferentes no mesmo balanço | erro | 25 |
+| Consolidado e individual no mesmo balanço | erro | 0 |
+| Entregue antes do fim do período (data impossível) | erro | 2 |
+| Ativo total diferente do passivo total (que inclui o patrimônio líquido), tolerância de 0,1% | erro | 7 |
+| Falta o ativo total ou o passivo total | erro | 7 |
+| Receita de janeiro a setembro diferente da soma dos 3 trimestres (tolerância de 1%) | aviso | 662 |
+| Ativo total 500 vezes maior ou menor que a mediana da empresa (escala trocada) | aviso | 727 |
+| Balanço anual sem demonstração do resultado | aviso | 10 |
+
+**Resultado:** 97,9% dos balanços anuais e 96,3% dos trimestrais aprovados sem ressalva; **reprovados: 17
+anuais (0,2%) e 24 trimestrais (0,1%)**. A Embraer passou em todos (64 balanços, 1 aviso).
+
+**O que a investigação ensinou.** Na primeira rodada, 115 balanços foram reprovados por números repetidos.
+Olhando o arquivo original da CVM, a causa era a demonstração inteira gravada até 4 vezes, com os mesmos
+valores: 111 balanços tinham só cópias idênticas, e 22 tinham conflitos de verdade (a mesma conta com
+valores diferentes). A carga passou a guardar uma cópia só, e o teste passou a reprovar apenas os conflitos.
+Os erros restantes são reais: passivo total informado como zero (BR Partners, CESP), balanço "entregue"
+antes do fim do trimestre (Athena Saúde) e, sobretudo, securitizadoras e holdings sem ações na bolsa, que
+saem de qualquer forma no filtro da Fase 5.

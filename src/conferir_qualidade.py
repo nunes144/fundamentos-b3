@@ -6,7 +6,8 @@ falhou, a gravidade e um detalhe. Duas gravidades:
   - aviso: o balanço é usado, mas o problema fica registrado para quem for analisar a empresa.
 
 Testes (todos em SQL, sobre os 11 milhões de linhas):
-  1. duplicado (erro): o mesmo número (conta, período) aparece mais de uma vez no mesmo balanço;
+  1. duplicado (erro): a mesma conta, no mesmo período, aparece com valores diferentes no mesmo balanço
+     (as cópias idênticas já são removidas na carga da Fase 2; as que sobram são conflitos de verdade);
   2. dois_escopos (erro): o mesmo balanço entrou como consolidado e como individual;
   3. data_impossivel (erro): balanço entregue antes do fim do período a que se refere;
   4. ativo_diferente_passivo (erro): ativo total diferente de passivo total (que inclui o patrimônio
@@ -31,7 +32,8 @@ FATOR_ESCALA = 500
 TESTES = {
     "duplicado": ("erro", """
         SELECT tipo, cnpj, data_referencia,
-               'conta ' || conta || ' (' || demonstracao || ') aparece ' || COUNT(*) || ' vezes' AS detalhe
+               'conta ' || conta || ' (' || demonstracao || ') aparece ' || COUNT(*) || ' vezes, com '
+               || COUNT(DISTINCT valor) || ' valores diferentes' AS detalhe
         FROM contas
         GROUP BY tipo, cnpj, data_referencia, demonstracao, conta, data_inicio, data_fim
         HAVING COUNT(*) > 1
