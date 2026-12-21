@@ -24,8 +24,18 @@
      - se a empresa não tem nenhum balanço decidido, o balanço fica sem número de ações.
    É uma decisão sobre o formato do dado (mil ou unidade), não sobre o seu valor.
 
-4. A consulta indicadores_em(data, regra): para cada empresa conhecida na data (Fase 4) com ação negociada
-   nos 10 dias anteriores: valor de mercado, liquidez e os indicadores
+4. Desdobramentos e grupamentos (tabela eventos). O número de ações vem do último documento público (FRE
+   ou balanço); se depois dele a empresa desdobrou ou grupou as ações, o preço do dia já é o novo e o
+   valor de mercado sai errado pelo fator do evento (a investigação achou Kepler Weber 50:1, Santander
+   55:1, Banco da Amazônia 100:1). Um evento é um pregão em que, no mesmo código, o preço salta mais de
+   25% para cima ou para baixo E o número de distribuição da B3 muda (a ação ficou "ex" algum direito);
+   um salto sem mudança de distribuição é notícia, não evento. O número de ações é multiplicado pelo
+   inverso do salto (preço caiu à metade = ações dobraram) em todos os eventos entre a data da contagem
+   e a data da consulta. Só usa preços até a data da consulta: não olha o futuro.
+
+5. A consulta indicadores_em(data, regra): para cada empresa conhecida na data (Fase 4) com ação negociada
+   nos 10 dias anteriores e contagem de ações de no máximo 24 meses: valor de mercado, liquidez e os
+   indicadores
      P/L = valor de mercado / lucro 12m        P/VP = valor de mercado / patrimônio líquido
      EV/EBIT = (valor de mercado + dívida líquida) / EBIT 12m
      ROE = lucro 12m / patrimônio líquido       margens EBIT e líquida = EBIT ou lucro / receita 12m
@@ -34,9 +44,12 @@
    Em bancos e outras financeiras (plano_financeiro) não existe dívida líquida nem EBIT no sentido usual:
    dívida líquida, EV/EBIT, margem EBIT e dívida líquida / patrimônio ficam vazios.
 
+   Coluna alerta: 'P/VP acima de 100' marca números que nenhuma empresa real tem (quase sempre um número de
+   ações ou um patrimônio errado no documento original). O backtest deve deixar essas linhas de fora.
+
    Volumes são somados em DECIMAL (exato), para o resultado não variar entre execuções.
 
-5. Teste "não olhar o futuro": remonta a Fase 4 e os preços só com o que existia em cada data e compara.
+6. Teste "não olhar o futuro": remonta a Fase 4 e os preços só com o que existia em cada data e compara.
 
 Uso:
     python src/montar_indicadores.py
@@ -49,6 +62,10 @@ BANCO = "data/fundamentos.duckdb"
 FAIXA_PVP = (0.1, 20)
 DIAS_PRECO = 10     # o preço vale se o último negócio foi há no máximo 10 dias
 DIAS_LIQUIDEZ = 30  # janela do volume médio diário
+SALTO_EVENTO = 1.25  # salto de preço (para cima ou para baixo) que, com mudança de distribuição, é evento
+DIAS_ENTRE_PREGOES = 30  # o salto só conta entre pregões com no máximo 30 dias de distância
+MESES_CONTAGEM = 24  # número de ações com mais de 24 meses não é usado
+PVP_ALERTA = 100
 
 TABELAS = [
     """
@@ -80,16 +97,34 @@ TABELAS = [
     """
     CREATE OR REPLACE TABLE precos_classe AS
     SELECT a.cnpj, c.data, a.classe,
-           arg_max(c.preco_fechamento, c.volume) AS preco,
+           arg_max(c.preco_fechamento, c.volume) AS preco, arg_max(c.ticker, c.volume) AS ticker,
+           arg_max(c.distribuicao, c.volume) AS distribuicao,
            CAST(SUM(CAST(c.volume AS DECIMAL(20, 2))) AS DOUBLE) AS volume
     FROM acoes AS a JOIN cotacoes AS c USING (ticker)
     WHERE a.classe IN ('ON', 'PN')
     GROUP BY ALL
     """,
     f"""
+    CREATE OR REPLACE TABLE eventos AS
+    WITH sequencia AS (
+        SELECT cnpj, classe, data, ticker, preco, distribuicao,
+               lag(data) OVER w AS data_anterior, lag(ticker) OVER w AS ticker_anterior,
+               lag(preco) OVER w AS preco_anterior, lag(distribuicao) OVER w AS distribuicao_anterior
+        FROM precos_classe
+        WINDOW w AS (PARTITION BY cnpj, classe ORDER BY data)
+    )
+    SELECT cnpj, classe, data, ticker, data_anterior, preco_anterior, preco,
+           distribuicao_anterior, distribuicao, preco_anterior / preco AS fator_acoes
+    FROM sequencia
+    WHERE ticker = ticker_anterior AND distribuicao <> distribuicao_anterior
+      AND preco > 0 AND preco_anterior > 0 AND data - data_anterior <= {DIAS_ENTRE_PREGOES}
+      AND (preco / preco_anterior > {SALTO_EVENTO} OR preco / preco_anterior < 1 / {SALTO_EVENTO})
+    """,
+    f"""
     CREATE OR REPLACE TABLE acoes_em_circulacao AS
     WITH base AS (
-        SELECT q.tipo, q.cnpj, q.data_referencia, q.escala, q.fonte, d.disp_normal, d.disp_conservadora,
+        SELECT q.tipo, q.cnpj, q.data_referencia, q.escala, q.fonte,
+               coalesce(q.data_fonte, q.data_referencia) AS data_contagem, d.disp_normal, d.disp_conservadora,
                greatest(coalesce(q.ordinarias, 0) - coalesce(q.ordinarias_tesouraria, 0), 0) AS on_informadas,
                greatest(coalesce(q.preferenciais, 0) - coalesce(q.preferenciais_tesouraria, 0), 0) AS pn_informadas,
                s.patrimonio_liquido
@@ -131,7 +166,7 @@ TABELAS = [
                    ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS fator_seguinte
         FROM por_balanco
     )
-    SELECT tipo, cnpj, data_referencia, disp_normal, disp_conservadora, escala, fonte,
+    SELECT tipo, cnpj, data_referencia, disp_normal, disp_conservadora, escala, fonte, data_contagem,
            on_informadas, pn_informadas, pvp_se_unidades,
            coalesce(fator_balanco, fator_anterior, fator_seguinte) AS fator,
            CASE WHEN fonte = 'FRE' THEN 'FRE (sempre em unidades)'
@@ -144,7 +179,7 @@ TABELAS = [
     """,
 ]
 
-# A consulta, em qualquer esquema ({e}): usa conhecido_em, precos_classe e acoes_em_circulacao do esquema.
+# A consulta, em qualquer esquema ({e}): usa conhecido_em, precos_classe, eventos e acoes_em_circulacao do esquema.
 CONSULTA = f"""
     CREATE OR REPLACE MACRO {{e}}.indicadores_em(data_corte, regra) AS TABLE
     WITH k AS (SELECT * FROM {{e}}.conhecido_em(data_corte, regra)),
@@ -160,25 +195,45 @@ CONSULTA = f"""
         WHERE data <= data_corte AND data > CAST(data_corte AS DATE) - INTERVAL {DIAS_PRECO} DAY
         GROUP BY cnpj, classe
     ),
+    ajustes AS (
+        SELECT q.cnpj, e.classe, product(e.fator_acoes ORDER BY e.data) AS fator, COUNT(*) AS eventos
+        FROM quantidade AS q
+        JOIN {{e}}.eventos AS e ON e.cnpj = q.cnpj AND e.data > q.data_contagem AND e.data <= data_corte
+        GROUP BY q.cnpj, e.classe
+    ),
     liquidez AS (
         SELECT cnpj, CAST(SUM(CAST(volume AS DECIMAL(20, 2))) / COUNT(DISTINCT data) AS DOUBLE) AS volume_medio_diario
         FROM {{e}}.precos_classe
         WHERE data <= data_corte AND data > CAST(data_corte AS DATE) - INTERVAL {DIAS_LIQUIDEZ} DAY
         GROUP BY cnpj
     ),
+    contagem AS (
+        SELECT q.cnpj, q.data_referencia AS data_acoes, q.data_contagem, q.fonte AS fonte_acoes, q.origem_fator,
+               pon.preco AS preco_on, ppn.preco AS preco_pn,
+               CASE WHEN pon.preco IS NOT NULL THEN coalesce(aon.fator, 1) ELSE coalesce(apn.fator, 1) END AS fator_eventos_on,
+               CASE WHEN ppn.preco IS NOT NULL THEN coalesce(apn.fator, 1) ELSE coalesce(aon.fator, 1) END AS fator_eventos_pn,
+               q.acoes_on, q.acoes_pn
+        FROM quantidade AS q
+        LEFT JOIN precos AS pon ON pon.cnpj = q.cnpj AND pon.classe = 'ON'
+        LEFT JOIN precos AS ppn ON ppn.cnpj = q.cnpj AND ppn.classe = 'PN'
+        LEFT JOIN ajustes AS aon ON aon.cnpj = q.cnpj AND aon.classe = 'ON'
+        LEFT JOIN ajustes AS apn ON apn.cnpj = q.cnpj AND apn.classe = 'PN'
+        WHERE coalesce(pon.preco, ppn.preco) IS NOT NULL
+          AND q.data_contagem > CAST(data_corte AS DATE) - INTERVAL {MESES_CONTAGEM} MONTH
+    ),
     base AS (
-        SELECT k.*, q.data_referencia AS data_acoes, q.fonte AS fonte_acoes, q.origem_fator, q.acoes_on, q.acoes_pn,
-               pon.preco AS preco_on, ppn.preco AS preco_pn, l.volume_medio_diario,
-               q.acoes_on * coalesce(pon.preco, ppn.preco) + q.acoes_pn * coalesce(ppn.preco, pon.preco) AS valor_mercado,
+        SELECT k.*, c.data_acoes, c.data_contagem, c.fonte_acoes, c.origem_fator,
+               c.fator_eventos_on, c.fator_eventos_pn,
+               c.acoes_on * c.fator_eventos_on AS acoes_on, c.acoes_pn * c.fator_eventos_pn AS acoes_pn,
+               c.preco_on, c.preco_pn, l.volume_medio_diario,
+               c.acoes_on * c.fator_eventos_on * coalesce(c.preco_on, c.preco_pn)
+                   + c.acoes_pn * c.fator_eventos_pn * coalesce(c.preco_pn, c.preco_on) AS valor_mercado,
                CASE WHEN NOT k.plano_financeiro
                     THEN coalesce(k.emprestimos_cp, 0) + coalesce(k.emprestimos_lp, 0) - coalesce(k.caixa, 0)
                END AS divida_liquida
         FROM k
-        JOIN quantidade AS q USING (cnpj)
-        LEFT JOIN precos AS pon ON pon.cnpj = k.cnpj AND pon.classe = 'ON'
-        LEFT JOIN precos AS ppn ON ppn.cnpj = k.cnpj AND ppn.classe = 'PN'
+        JOIN contagem AS c USING (cnpj)
         LEFT JOIN liquidez AS l ON l.cnpj = k.cnpj
-        WHERE coalesce(pon.preco, ppn.preco) IS NOT NULL
     )
     SELECT *,
            CASE WHEN lucro_12m > 0 THEN valor_mercado / lucro_12m END AS pl,
@@ -187,14 +242,16 @@ CONSULTA = f"""
            CASE WHEN patrimonio_liquido > 0 THEN lucro_12m / patrimonio_liquido END AS roe,
            CASE WHEN receita_12m > 0 AND NOT plano_financeiro THEN ebit_12m / receita_12m END AS margem_ebit,
            CASE WHEN receita_12m > 0 THEN lucro_12m / receita_12m END AS margem_liquida,
-           CASE WHEN patrimonio_liquido > 0 THEN divida_liquida / patrimonio_liquido END AS divida_liquida_pl
+           CASE WHEN patrimonio_liquido > 0 THEN divida_liquida / patrimonio_liquido END AS divida_liquida_pl,
+           CASE WHEN patrimonio_liquido > 0 AND valor_mercado / patrimonio_liquido > {PVP_ALERTA}
+                THEN 'P/VP acima de {PVP_ALERTA}' END AS alerta
     FROM base
 """
 
 
-def mostrar(banco, titulo, sql):
+def mostrar(banco, titulo, sql, max_rows=40):
     print(f"\n=== {titulo} ===")
-    print(banco.sql(sql))
+    banco.sql(sql).show(max_rows=max_rows, max_width=250)
 
 
 def teste_nao_olhar_futuro(banco):
@@ -207,6 +264,7 @@ def teste_nao_olhar_futuro(banco):
             montar_point_in_time(banco, "teste", filtro=f"AND {coluna} <= DATE '{data}'")
             banco.execute(f"CREATE TABLE teste.precos_classe AS SELECT * FROM main.precos_classe WHERE data <= DATE '{data}'")
             disp = "disp_conservadora" if regra == "conservadora" else "disp_normal"
+            banco.execute(f"CREATE TABLE teste.eventos AS SELECT * FROM main.eventos WHERE data <= DATE '{data}'")
             banco.execute(f"CREATE TABLE teste.acoes_em_circulacao AS SELECT * FROM main.acoes_em_circulacao "
                           f"WHERE {disp} <= DATE '{data}'")
             banco.execute(CONSULTA.format(e="teste"))
@@ -255,6 +313,23 @@ def main():
         FROM acoes_em_circulacao GROUP BY ALL ORDER BY balancos DESC
     """)
 
+    mostrar(banco, "3b. Desdobramentos e grupamentos detectados (salto de preço com mudança de distribuição)", """
+        SELECT year(data) AS ano, COUNT(*) AS eventos, COUNT(DISTINCT cnpj) AS empresas,
+               COUNT(*) FILTER (WHERE fator_acoes > 1) AS desdobramentos_ou_bonificacoes,
+               COUNT(*) FILTER (WHERE fator_acoes < 1) AS grupamentos
+        FROM eventos GROUP BY ano ORDER BY ano
+    """)
+
+    mostrar(banco, "3c. Os eventos dos casos da investigação", """
+        SELECT left(b.empresa, 28) AS empresa, e.ticker, e.data_anterior, e.data, e.preco_anterior, e.preco,
+               e.distribuicao_anterior, e.distribuicao, round(e.fator_acoes, 4) AS fator_acoes
+        FROM eventos AS e
+        JOIN (SELECT DISTINCT cnpj, empresa FROM balancos) AS b USING (cnpj)
+        WHERE b.empresa ILIKE 'KEPLER WEBER%' OR b.empresa ILIKE 'BCO SANTANDER (BRASIL)%'
+           OR b.empresa ILIKE 'BCO AMAZONIA%' OR b.empresa ILIKE 'DEXXOS%' OR b.empresa ILIKE 'TEC TOY%'
+        ORDER BY empresa, e.data
+    """)
+
     mostrar(banco, "4. Embraer no fim de 2024 e de 2025", """
         SELECT DATE '2024-12-30' AS data, round(preco_on, 2) AS preco, round(acoes_on / 1e6, 1) AS acoes_mi,
                round(valor_mercado / 1e9, 1) AS valor_mercado_bi, round(pl, 1) AS pl, round(pvp, 2) AS pvp,
@@ -292,14 +367,15 @@ def main():
         WITH datas AS (
             SELECT unnest(generate_series(DATE '2013-01-10', DATE '2026-01-10', INTERVAL 1 YEAR))::DATE AS d
         )
-        SELECT year(datas.d) AS ano, left(i.empresa, 28) AS empresa, i.fonte_acoes, i.origem_fator,
-               i.data_acoes, round((i.acoes_on + i.acoes_pn) / 1e6, 1) AS acoes_mi,
+        SELECT year(datas.d) AS ano, left(i.empresa, 28) AS empresa, i.fonte_acoes, i.data_contagem,
+               round(i.fator_eventos_on, 4) AS fator_eventos, i.alerta,
+               round((i.acoes_on + i.acoes_pn) / 1e6, 1) AS acoes_mi,
                coalesce(i.preco_on, i.preco_pn) AS preco, round(i.valor_mercado / 1e9, 1) AS valor_mercado_bi,
                round(i.patrimonio_liquido / 1e6, 1) AS pl_mi, round(i.pvp, 1) AS pvp
         FROM datas, LATERAL (SELECT * FROM indicadores_em(datas.d, 'normal')) AS i
         WHERE i.valor_mercado > 700e9 OR i.pvp > 30
         ORDER BY ano, i.valor_mercado DESC
-    """)
+    """, max_rows=60)
 
     mostrar(banco, "5d. FRE x balanço (2020 em diante): os maiores desacordos entre empresas com ação negociada", """
         WITH comparacao AS (
@@ -326,16 +402,18 @@ def main():
         WITH datas AS (
             SELECT unnest(generate_series(DATE '2013-01-10', DATE '2026-01-10', INTERVAL 1 YEAR))::DATE AS d
         )
-        SELECT year(datas.d) AS ano, COUNT(*) AS empresas, COUNT(pl) AS com_pl,
+        SELECT year(datas.d) AS ano, COUNT(*) AS empresas, COUNT(alerta) AS com_alerta, COUNT(pl) AS com_pl,
                round(median(pl), 1) AS pl_mediano, round(median(pvp), 2) AS pvp_mediano,
-               round(median(roe), 3) AS roe_mediano, round(SUM(valor_mercado) / 1e12, 2) AS valor_total_tri
+               round(median(roe), 3) AS roe_mediano,
+               round(SUM(valor_mercado) FILTER (WHERE alerta IS NULL) / 1e12, 2) AS valor_total_tri,
+               round(MAX(valor_mercado) FILTER (WHERE alerta IS NULL) / 1e9, 0) AS maior_empresa_bi
         FROM datas, LATERAL (SELECT * FROM indicadores_em(datas.d, 'normal')) AS i
         GROUP BY ano ORDER BY ano
     """)
 
     teste_nao_olhar_futuro(banco)
     banco.close()
-    print(f"\nTabelas acoes, precos_classe, acoes_em_circulacao e a consulta indicadores_em salvas em {BANCO}")
+    print(f"\nTabelas acoes, precos_classe, eventos, acoes_em_circulacao e a consulta indicadores_em salvas em {BANCO}")
 
 
 if __name__ == "__main__":

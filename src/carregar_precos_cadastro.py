@@ -7,6 +7,10 @@ cotacoes: um pregão de uma ação por linha, lido dos arquivos COTAHIST da B3 (
   mercado à vista (TPMERC 010), no lote padrão e nas situações especiais (empresas em recuperação judicial,
   concordatárias etc.), que importam para não haver viés de sobrevivência. O preço é dividido pelo fator
   de cotação (alguns papéis eram cotados por lote de mil ações). Preços NÃO ajustados por proventos.
+  A coluna distribuicao (DISMES no layout da B3) é o número sequencial do "estado de direito" do papel:
+  muda no dia em que a ação passa a ser negociada sem um direito (ex-dividendo, ex-desdobramento,
+  ex-grupamento...). Serve para separar um salto de preço causado por desdobramento ou grupamento de
+  um salto causado por notícia.
 
 valores_mobiliarios_brutos: o arquivo de valores mobiliários do FCA (CVM), como veio, todas as colunas em
   texto. A ponte entre o CNPJ e o código de negociação é montada na próxima etapa, depois de conhecermos
@@ -50,7 +54,8 @@ def main():
                 / CAST(substr(linha, 211, 7) AS INTEGER)              AS preco_fechamento,
             CAST(substr(linha, 171, 18) AS HUGEINT) / 100.0            AS volume,
             CAST(substr(linha, 148, 5) AS INTEGER)                     AS negocios,
-            substr(linha, 231, 12)                                     AS isin
+            substr(linha, 231, 12)                                     AS isin,
+            TRY_CAST(substr(linha, 243, 3) AS INTEGER)                 AS distribuicao
         FROM read_csv('data/b3/COTAHIST_A*.TXT', header=false, columns={{'linha': 'VARCHAR'}},
                       delim='\\t', quote='', escape='', auto_detect=false)
         WHERE substr(linha, 1, 2) = '01' AND substr(linha, 25, 3) = '010'
