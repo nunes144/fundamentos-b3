@@ -36,6 +36,9 @@ TIPOS = ["dfp", "itr"]
 ENDERECO = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/{TIPO}/DADOS/{tipo}_cia_aberta_{ano}.zip"
 PASTA = "data/cvm"
 TENTATIVAS = 3
+# Alguns servidores (como o da B3) recusam downloads que não se identificam como um navegador (erro 403).
+CABECALHOS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 
 
 def baixar(url, destino):
@@ -43,7 +46,8 @@ def baixar(url, destino):
     temporario = destino + ".parcial"
     for tentativa in range(1, TENTATIVAS + 1):
         try:
-            with urllib.request.urlopen(url, timeout=120) as resposta, open(temporario, "wb") as arquivo:
+            pedido = urllib.request.Request(url, headers=CABECALHOS)
+            with urllib.request.urlopen(pedido, timeout=120) as resposta, open(temporario, "wb") as arquivo:
                 while bloco := resposta.read(1024 * 1024):
                     arquivo.write(bloco)
             os.replace(temporario, destino)
