@@ -12,10 +12,15 @@
    A investigação da etapa anterior mostrou que a unidade (ações ou milhares de ações) NÃO segue a escala do
    balanço, e que a mesma empresa pode mudar de formato (o Banestes passou de milhares para unidades em 2026).
    A regra adotada, para cada balanço:
-     - calcula o P/VP no fim do período nas duas hipóteses; como elas diferem 1.000 vezes e a faixa
-       plausível (0,1 a 20) cobre só 200 vezes, no máximo uma cai na faixa: essa é a unidade do balanço;
+     - número vindo do formulário de referência (FRE, anos 2010-2019): sempre em unidades. A validação em
+       montar_acoes.py mostrou isso: quando o balanço informa em milhares, o FRE é exatamente 1.000 vezes
+       maior (4.455 balanços); o contrário quase nunca acontece (2 balanços). Decidir o FRE pelo P/VP pode
+       errar em empresas com P/VP real abaixo de 0,1 (em crise): multiplicar por 1.000 cai na faixa plausível;
+     - número vindo do próprio balanço (DFP/ITR, 2020 em diante): calcula o P/VP no fim do período nas
+       duas hipóteses; como elas diferem 1.000 vezes e a faixa plausível (0,1 a 20) cobre só 200 vezes, no
+       máximo uma cai na faixa: essa é a unidade do balanço;
      - se nenhuma cai (em geral, a ação não negociou perto da data), usa a unidade do balanço decidido
-       mais recente ANTERIOR da mesma empresa; se não houver, a do balanço decidido seguinte;
+       mais recente ANTERIOR da mesma empresa e da mesma fonte; se não houver, a do balanço decidido seguinte;
      - se a empresa não tem nenhum balanço decidido, o balanço fica sem número de ações.
    É uma decisão sobre o formato do dado (mil ou unidade), não sobre o seu valor.
 
@@ -84,7 +89,7 @@ TABELAS = [
     f"""
     CREATE OR REPLACE TABLE acoes_em_circulacao AS
     WITH base AS (
-        SELECT q.tipo, q.cnpj, q.data_referencia, q.escala, d.disp_normal, d.disp_conservadora,
+        SELECT q.tipo, q.cnpj, q.data_referencia, q.escala, q.fonte, d.disp_normal, d.disp_conservadora,
                greatest(coalesce(q.ordinarias, 0) - coalesce(q.ordinarias_tesouraria, 0), 0) AS on_informadas,
                greatest(coalesce(q.preferenciais, 0) - coalesce(q.preferenciais_tesouraria, 0), 0) AS pn_informadas,
                s.patrimonio_liquido
@@ -110,7 +115,8 @@ TABELAS = [
     ),
     por_balanco AS (
         SELECT *,
-               CASE WHEN patrimonio_liquido > 0 AND pvp_se_unidades BETWEEN {FAIXA_PVP[0]} AND {FAIXA_PVP[1]} THEN 1
+               CASE WHEN fonte = 'FRE' THEN 1
+                    WHEN patrimonio_liquido > 0 AND pvp_se_unidades BETWEEN {FAIXA_PVP[0]} AND {FAIXA_PVP[1]} THEN 1
                     WHEN patrimonio_liquido > 0 AND pvp_se_unidades * 1000 BETWEEN {FAIXA_PVP[0]} AND {FAIXA_PVP[1]} THEN 1000
                END AS fator_balanco
         FROM teste
@@ -118,17 +124,18 @@ TABELAS = [
     vizinhos AS (
         SELECT *,
                last_value(fator_balanco IGNORE NULLS) OVER (
-                   PARTITION BY cnpj ORDER BY data_referencia, tipo
+                   PARTITION BY cnpj, fonte ORDER BY data_referencia, tipo
                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS fator_anterior,
                first_value(fator_balanco IGNORE NULLS) OVER (
-                   PARTITION BY cnpj ORDER BY data_referencia, tipo
+                   PARTITION BY cnpj, fonte ORDER BY data_referencia, tipo
                    ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS fator_seguinte
         FROM por_balanco
     )
-    SELECT tipo, cnpj, data_referencia, disp_normal, disp_conservadora, escala,
+    SELECT tipo, cnpj, data_referencia, disp_normal, disp_conservadora, escala, fonte,
            on_informadas, pn_informadas, pvp_se_unidades,
            coalesce(fator_balanco, fator_anterior, fator_seguinte) AS fator,
-           CASE WHEN fator_balanco IS NOT NULL THEN 'P/VP do balanço'
+           CASE WHEN fonte = 'FRE' THEN 'FRE (sempre em unidades)'
+                WHEN fator_balanco IS NOT NULL THEN 'P/VP do balanço'
                 WHEN fator_anterior IS NOT NULL THEN 'balanço anterior da empresa'
                 WHEN fator_seguinte IS NOT NULL THEN 'balanço seguinte da empresa' END AS origem_fator,
            on_informadas * coalesce(fator_balanco, fator_anterior, fator_seguinte) AS acoes_on,
@@ -160,7 +167,7 @@ CONSULTA = f"""
         GROUP BY cnpj
     ),
     base AS (
-        SELECT k.*, q.data_referencia AS data_acoes, q.acoes_on, q.acoes_pn,
+        SELECT k.*, q.data_referencia AS data_acoes, q.fonte AS fonte_acoes, q.origem_fator, q.acoes_on, q.acoes_pn,
                pon.preco AS preco_on, ppn.preco AS preco_pn, l.volume_medio_diario,
                q.acoes_on * coalesce(pon.preco, ppn.preco) + q.acoes_pn * coalesce(ppn.preco, pon.preco) AS valor_mercado,
                CASE WHEN NOT k.plano_financeiro
@@ -279,6 +286,40 @@ def main():
                round(valor_mercado / 1e9, 2) AS valor_mercado_bi, round(patrimonio_liquido / 1e6, 1) AS pl_mi,
                round(pvp, 1) AS pvp, round(volume_medio_diario / 1e6, 2) AS volume_dia_mi
         FROM indicadores_em(DATE '2026-11-30', 'normal') WHERE pvp > 30 ORDER BY pvp DESC
+    """)
+
+    mostrar(banco, "5c. Auditoria em todos os anos: valor de mercado acima de R$ 700 bi ou P/VP acima de 30", """
+        WITH datas AS (
+            SELECT unnest(generate_series(DATE '2013-01-10', DATE '2026-01-10', INTERVAL 1 YEAR))::DATE AS d
+        )
+        SELECT year(datas.d) AS ano, left(i.empresa, 28) AS empresa, i.fonte_acoes, i.origem_fator,
+               i.data_acoes, round((i.acoes_on + i.acoes_pn) / 1e6, 1) AS acoes_mi,
+               coalesce(i.preco_on, i.preco_pn) AS preco, round(i.valor_mercado / 1e9, 1) AS valor_mercado_bi,
+               round(i.patrimonio_liquido / 1e6, 1) AS pl_mi, round(i.pvp, 1) AS pvp
+        FROM datas, LATERAL (SELECT * FROM indicadores_em(datas.d, 'normal')) AS i
+        WHERE i.valor_mercado > 700e9 OR i.pvp > 30
+        ORDER BY ano, i.valor_mercado DESC
+    """)
+
+    mostrar(banco, "5d. FRE x balanço (2020 em diante): os maiores desacordos entre empresas com ação negociada", """
+        WITH comparacao AS (
+            SELECT b.empresa, d.data_referencia, f.data_entrega AS data_fre,
+                   d.ordinarias + coalesce(d.preferenciais, 0) AS no_balanco,
+                   f.ordinarias + coalesce(f.preferenciais, 0) AS no_fre
+            FROM quantidade_acoes AS d
+            JOIN balancos AS b USING (tipo, cnpj, data_referencia)
+            ASOF JOIN capital_fre AS f ON f.cnpj = d.cnpj AND b.data_primeira_versao >= f.data_entrega
+            WHERE d.fonte = 'DFP/ITR' AND d.tipo = 'DFP'
+              AND f.data_entrega > b.data_primeira_versao - INTERVAL 24 MONTH
+              AND d.ordinarias + coalesce(d.preferenciais, 0) > 0
+              AND d.cnpj IN (SELECT cnpj FROM acoes)
+        )
+        SELECT left(empresa, 28) AS empresa, data_referencia, data_fre, no_balanco, no_fre,
+               round(no_fre / no_balanco, 3) AS razao
+        FROM comparacao
+        WHERE abs(no_fre / no_balanco - 1) > 0.20 AND abs(no_fre / no_balanco / 1000 - 1) > 0.20
+        ORDER BY greatest(no_fre / no_balanco, no_balanco / no_fre) DESC
+        LIMIT 15
     """)
 
     mostrar(banco, "6. Universo e indicadores típicos (medianas) no começo de cada ano", """
