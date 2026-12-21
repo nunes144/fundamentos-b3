@@ -21,6 +21,8 @@ import consultas_painel as c
 st.set_page_config(page_title="Fundamentos B3: painel do analista", layout="wide")
 
 PERCENTUAL = "%.1f%%"
+ORDEM_CARTEIRAS = ["valor", "valor + qualidade", "qualidade", "universo (peso igual)",
+                   "universo (peso por valor de mercado)", "BOVA11", "Selic"]
 
 
 @st.cache_resource
@@ -103,7 +105,13 @@ with aba_ficha:
         indicador = st.radio("Indicador", ["valor_mercado_bi", "pl", "pvp", "ev_ebit", "roe_pct"], horizontal=True,
                              format_func=lambda x: {"valor_mercado_bi": "Valor de mercado (R$ bi)", "pl": "P/L",
                                                     "pvp": "P/VP", "ev_ebit": "EV/EBIT", "roe_pct": "ROE (%)"}[x])
-        st.line_chart(historico.set_index("data")[[indicador]], height=280)
+        serie = historico.assign(data=pd.to_datetime(historico.data))[["data", indicador]].dropna()
+        linha_historico = alt.Chart(serie).mark_line().encode(
+            x=alt.X("data:T", title=None, axis=alt.Axis(format="%Y", tickCount="year")),
+            y=alt.Y(f"{indicador}:Q", title=None),
+            tooltip=[alt.Tooltip("data:T", title="data", format="%d/%m/%Y"),
+                     alt.Tooltip(f"{indicador}:Q", title="valor", format=",.2f")])
+        st.altair_chart(linha_historico.properties(height=280), width="stretch")
 
     esquerda, direita = st.columns(2)
     with esquerda:
@@ -117,7 +125,11 @@ with aba_ficha:
             "rendimento_pct": st.column_config.NumberColumn("rendimento", format=PERCENTUAL)})
     with direita:
         st.markdown("**Passagens pelas carteiras do backtest** (versão honesta)")
-        st.dataframe(consulta("ficha_carteiras", cnpj), hide_index=True, width="stretch")
+        passagens = consulta("ficha_carteiras", cnpj)
+        if passagens.empty:
+            st.write("Nunca entrou nas carteiras valor, qualidade ou valor + qualidade.")
+        else:
+            st.dataframe(passagens, hide_index=True, width="stretch")
 
 # ---------- triagem ----------
 
@@ -135,10 +147,19 @@ with aba_triagem:
                                                         "pvp": "P/VP"}[x])
     tabela = consulta("triagem", data, regra, volume * 1e6, financeiras)
     tabela = tabela.sort_values(ordem, ascending=ordem != "valor_mercado_bi", na_position="last")
-    corte = int(-(-len(tabela) * c.FRACAO // 1))
-    st.caption(f"{len(tabela)} empresas no universo (sem alerta e com o volume mínimo). As carteiras do backtest "
-               f"ficam com as {corte} primeiras de cada ranking (o melhor quinto). Posição 1 = mais barata (EV/EBIT) "
-               f"ou mais rentável (ROE).")
+    cortes = {nome: int(-(-tabela[coluna].notna().sum() * c.FRACAO // 1)) for nome, coluna in
+              [("valor", "posicao_valor"), ("qualidade", "posicao_qualidade"),
+               ("valor + qualidade", "posicao_combinada")]}
+    tabela.insert(2, "entraria_em", [
+        ", ".join(nome for nome, coluna in [("valor", "posicao_valor"), ("valor + qualidade", "posicao_combinada"),
+                                            ("qualidade", "posicao_qualidade")]
+                  if pd.notna(linha[coluna]) and linha[coluna] <= cortes[nome])
+        for _, linha in tabela.iterrows()])
+    st.caption(f"{len(tabela)} empresas no universo (sem alerta e com o volume mínimo). Cada carteira fica com o "
+               f"melhor quinto de quem tem o indicador: as {cortes['valor']} primeiras em valor (EV/EBIT positivo), "
+               f"as {cortes['qualidade']} primeiras em qualidade (ROE) e as {cortes['valor + qualidade']} primeiras "
+               f"em valor + qualidade. Posição 1 = mais barata (EV/EBIT) ou mais rentável (ROE). A coluna "
+               f"\"entraria em\" diz em quais carteiras a empresa estaria com estes filtros.")
     st.dataframe(tabela.drop(columns=["cnpj"]), hide_index=True, width="stretch", height=560,
                  column_config={
                      "valor_mercado_bi": st.column_config.NumberColumn("valor de mercado (R$ bi)", format="%.1f"),
@@ -152,7 +173,10 @@ with aba_triagem:
                      "divida_liquida_pl": st.column_config.NumberColumn("dív. líq./PL", format="%.2f"),
                      "posicao_valor": st.column_config.NumberColumn("posição valor"),
                      "posicao_qualidade": st.column_config.NumberColumn("posição qualidade"),
-                     "posicao_combinada": st.column_config.NumberColumn("posição valor + qualidade")})
+                     "posicao_combinada": st.column_config.NumberColumn("posição valor + qualidade"),
+                     "entraria_em": st.column_config.TextColumn("entraria em"),
+                     "balanco_divulgado_em": st.column_config.DateColumn("balanço divulgado em", format="DD/MM/YYYY"),
+                     "data_balanco": st.column_config.DateColumn("data do balanço", format="DD/MM/YYYY")})
     st.download_button("Baixar a triagem em CSV", tabela.to_csv(index=False, sep=";", decimal=","),
                        file_name=f"triagem_{data}.csv", mime="text/csv")
 
@@ -163,10 +187,14 @@ with aba_backtest:
     medida = st.radio("Retorno", ["retorno", "retorno_preco"], horizontal=True,
                       format_func=lambda x: {"retorno": "com dividendos", "retorno_preco": "só preço"}[x])
     curvas = consulta("backtest_curvas", medida).reset_index().melt("data", var_name="carteira", value_name="reais")
-    grafico = alt.Chart(curvas.dropna()).mark_line().encode(
-        x=alt.X("data:T", title=None),
-        y=alt.Y("reais:Q", title="R$ 1 investido em jan/2013", scale=alt.Scale(type="log")),
-        color=alt.Color("carteira:N", title=None, legend=alt.Legend(orient="bottom")),
+    curvas["data"] = pd.to_datetime(curvas.data)
+    curvas = curvas.dropna()
+    grafico = alt.Chart(curvas).mark_line().encode(
+        x=alt.X("data:T", title=None, axis=alt.Axis(format="%Y", tickCount="year")),
+        y=alt.Y("reais:Q", title="R$ 1 investido em jan/2013",
+                scale=alt.Scale(type="log", domain=[curvas.reais.min() * 0.95, curvas.reais.max() * 1.05])),
+        color=alt.Color("carteira:N", title=None, sort=ORDEM_CARTEIRAS,
+                        legend=alt.Legend(orient="bottom", labelLimit=400, columns=4)),
         tooltip=["carteira", alt.Tooltip("data:T", format="%m/%Y"), alt.Tooltip("reais:Q", format=".2f")])
     st.altair_chart(grafico.properties(height=380), width="stretch")
     st.caption("Escala logarítmica: a mesma inclinação é o mesmo retorno percentual. "
@@ -178,7 +206,8 @@ with aba_backtest:
         "volatilidade_pct": st.column_config.NumberColumn("volatilidade", format=PERCENTUAL),
         "maior_queda_pct": st.column_config.NumberColumn("maior queda", format=PERCENTUAL),
         "retorno_total_pct": st.column_config.NumberColumn("retorno no período", format="%.0f%%"),
-        "giro_medio_pct": st.column_config.NumberColumn("giro mensal", format="%.0f%%")})
+        "giro_medio_pct": st.column_config.NumberColumn("giro mensal", format="%.0f%%"),
+        "acoes_media": st.column_config.NumberColumn("ações (média)", format="%.0f")})
 
     esquerda, direita = st.columns(2)
     with esquerda:
@@ -186,7 +215,8 @@ with aba_backtest:
         st.dataframe(consulta("backtest_vantagem"), hide_index=True, width="stretch", column_config={
             "vantagem_ao_ano_pct": st.column_config.NumberColumn("vantagem ao ano", format="%.1f p.p."),
             "estatistica_t": st.column_config.NumberColumn("estatística t", format="%.2f"),
-            "pct_meses_ganhando": st.column_config.NumberColumn("meses ganhando", format="%.0f%%")})
+            "pct_meses_ganhando": st.column_config.NumberColumn("meses ganhando", format="%.0f%%"),
+            "anos_ganhando": st.column_config.TextColumn("anos ganhando")})
         st.caption("Estatística t acima de 2: é difícil que a vantagem seja só sorte.")
     with direita:
         st.markdown("**Os dois efeitos** (pontos de retorno ao ano)")
@@ -198,7 +228,11 @@ with aba_backtest:
                    "Correções: regra normal − regra conservadora.")
 
     st.markdown("**Retorno em cada ano, % (com dividendos)**")
-    st.dataframe(consulta("backtest_anual").round(1), width="stretch")
+    anual = consulta("backtest_anual")
+    anual = anual[[coluna for coluna in ORDEM_CARTEIRAS if coluna in anual.columns]]
+    st.dataframe(anual, width="stretch", height=35 * (len(anual) + 1) + 3,
+                 column_config={coluna: st.column_config.NumberColumn(format="%.1f") for coluna in anual.columns}
+                 | {"ano": st.column_config.NumberColumn(format="%d")})
 
 # ---------- carteira atual ----------
 
@@ -217,8 +251,10 @@ with aba_carteira:
         st.caption(f"Motivo: entre as {universo} empresas do universo da data, entram {motivo} (o melhor quinto). "
                    f"A posição 1 é a mais barata (EV/EBIT) ou a mais rentável (ROE). Data fixa: a última do "
                    f"backtest, independente da data escolhida ao lado.")
+        st.caption("ROE negativo na carteira valor é sinal de alerta: a empresa está barata porque dá prejuízo. "
+                   "É o que a carteira valor + qualidade tenta evitar.")
         st.dataframe(carteira.drop(columns=["data", "universo", "peso_pct"]), hide_index=True,
-                     width="stretch", height=520, column_config={
+                     width="stretch", height=35 * (len(carteira) + 1) + 3, column_config={
                          "valor_mercado_bi": st.column_config.NumberColumn("valor de mercado (R$ bi)", format="%.1f"),
                          "ev_ebit": st.column_config.NumberColumn("EV/EBIT", format="%.1f"),
                          "roe_pct": st.column_config.NumberColumn("ROE", format=PERCENTUAL),

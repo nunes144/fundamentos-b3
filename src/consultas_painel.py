@@ -86,6 +86,7 @@ def triagem(banco, data, regra="normal", volume_minimo=VOLUME_MINIMO, incluir_fi
 
     posicao_valor: 1 = menor EV/EBIT positivo; posicao_qualidade: 1 = maior ROE;
     posicao_combinada: 1 = menor soma das duas (só quem tem as duas), como na carteira valor + qualidade.
+    Empates são desfeitos pelo CNPJ, exatamente como no backtest.
     """
     return banco.sql("""
         WITH universo AS (
@@ -94,9 +95,10 @@ def triagem(banco, data, regra="normal", volume_minimo=VOLUME_MINIMO, incluir_fi
         ),
         posicoes AS (
             SELECT *,
-                   CASE WHEN ev_ebit > 0 THEN rank() OVER (PARTITION BY ev_ebit > 0 ORDER BY ev_ebit) END
+                   CASE WHEN ev_ebit > 0 THEN row_number() OVER (PARTITION BY ev_ebit > 0 ORDER BY ev_ebit, cnpj) END
                        AS posicao_valor,
-                   CASE WHEN roe IS NOT NULL THEN rank() OVER (PARTITION BY roe IS NOT NULL ORDER BY roe DESC) END
+                   CASE WHEN roe IS NOT NULL THEN
+                        row_number() OVER (PARTITION BY roe IS NOT NULL ORDER BY roe DESC, cnpj) END
                        AS posicao_qualidade
             FROM universo
         ),
@@ -112,8 +114,8 @@ def triagem(banco, data, regra="normal", volume_minimo=VOLUME_MINIMO, incluir_fi
                volume_medio_diario / 1e6 AS volume_dia_mi, pl, pvp, ev_ebit, 100 * roe AS roe_pct,
                100 * margem_ebit AS margem_ebit_pct, 100 * margem_liquida AS margem_liquida_pct,
                divida_liquida_pl, posicao_valor, posicao_qualidade,
-               CASE WHEN soma_posicoes IS NOT NULL THEN rank() OVER (
-                   PARTITION BY soma_posicoes IS NOT NULL ORDER BY soma_posicoes) END AS posicao_combinada,
+               CASE WHEN soma_posicoes IS NOT NULL THEN row_number() OVER (
+                   PARTITION BY soma_posicoes IS NOT NULL ORDER BY soma_posicoes, cnpj) END AS posicao_combinada,
                divulgado_em AS balanco_divulgado_em, data_balanco
         FROM soma
         ORDER BY posicao_combinada NULLS LAST, posicao_valor NULLS LAST
@@ -218,8 +220,10 @@ def carteira_atual(banco, estrategia):
         ),
         posicoes AS (
             SELECT cnpj,
-                   CASE WHEN ev_ebit > 0 THEN rank() OVER (PARTITION BY ev_ebit > 0 ORDER BY ev_ebit) END AS posicao_valor,
-                   CASE WHEN roe IS NOT NULL THEN rank() OVER (PARTITION BY roe IS NOT NULL ORDER BY roe DESC) END
+                   CASE WHEN ev_ebit > 0 THEN row_number() OVER (PARTITION BY ev_ebit > 0 ORDER BY ev_ebit, cnpj) END
+                       AS posicao_valor,
+                   CASE WHEN roe IS NOT NULL THEN
+                        row_number() OVER (PARTITION BY roe IS NOT NULL ORDER BY roe DESC, cnpj) END
                        AS posicao_qualidade,
                    COUNT(*) OVER () AS universo
             FROM universo
