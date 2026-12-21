@@ -37,6 +37,10 @@
    fator desse evento em relação ao balanço anterior (diferença de até 20%), a empresa informou o número
    de depois do evento (caso da Magazine Luiza, desdobramento de 4 para 1 em outubro de 2020, informado no
    balanço de 30/09/2020): a contagem passa a valer da data de entrega, e o evento não é aplicado de novo.
+   Contagem de antes do IPO não vale depois dele: antes de abrir o capital, a empresa tem poucas ações
+   (a Auren informava 1.000, a Smartfit 23 mil); no IPO emite milhões, sem salto de preço. Uma contagem
+   com data anterior ao primeiro pregão da empresa na B3 (coluna antes_do_ipo) não é usada: a empresa fica
+   sem valor de mercado até sair o primeiro balanço depois do IPO (de 1 a 4 meses).
 
 5. A consulta indicadores_em(data, regra): para cada empresa conhecida na data (Fase 4) com ação negociada
    nos 10 dias anteriores e contagem de ações de no máximo 24 meses: valor de mercado, liquidez e os
@@ -51,10 +55,11 @@
 
    Coluna alerta: marca números que nenhuma empresa real tem. O backtest deixa essas linhas de fora.
      - 'P/VP acima de 100': quase sempre um número de ações ou um patrimônio errado no documento original;
-     - 'P/VP abaixo de 0.1': quase sempre um número de ações antigo, menor que o real. Acontece logo depois
-       de um IPO ou de uma emissão grande de ações: até sair o balanço seguinte, a última contagem conhecida
-       é a de antes da oferta. Foi o que a auditoria de dividendos encontrou (Auren, Armac, Kora, GPS em 2021,
-       com valor de mercado perto de zero e "dividendos" de milhares de % ao mês).
+     - 'volume diário acima de 50% do valor de mercado': a empresa inteira trocaria de mãos a cada dois
+       pregões, durante um mês. No universo, a mediana é 0,45% e 99% das linhas ficam abaixo de 9,3%: o
+       que passa de 50% é valor de mercado errado (número de ações antigo ou em outra unidade).
+     P/VP baixo NÃO é alerta: empresas em crise valem mesmo menos de 10% do patrimônio (Oi, Americanas,
+     Hapvida, Metalúrgica Gerdau), e tirá-las do universo seria viés de sobrevivência.
 
    Volumes são somados em DECIMAL (exato), para o resultado não variar entre execuções.
 
@@ -75,7 +80,7 @@ SALTO_EVENTO = 1.25  # salto de preço (para cima ou para baixo) que, com mudan�
 DIAS_ENTRE_PREGOES = 30  # o salto só conta entre pregões com no máximo 30 dias de distância
 MESES_CONTAGEM = 24  # número de ações com mais de 24 meses não é usado
 PVP_ALERTA = 100
-PVP_ALERTA_MINIMO = 0.1  # o mesmo limite de baixo da FAIXA_PVP
+GIRO_ALERTA = 0.5    # volume médio diário acima de 50% do valor de mercado
 
 TABELAS = [
     """
@@ -211,9 +216,11 @@ TABELAS = [
                 WHEN c.total_anterior > 0 AND c.acoes_on + c.acoes_pn > 0
                      AND abs(ln((c.acoes_on + c.acoes_pn) / c.total_anterior / j.fator_janela)) < ln(1.2)
                 THEN 'balanço já informa o número de depois do evento'
-                ELSE 'balanço informa o número de antes do evento' END AS evento_na_entrega
+                ELSE 'balanço informa o número de antes do evento' END AS evento_na_entrega,
+           coalesce(c.data_contagem < ip.primeiro_pregao, false) AS antes_do_ipo
     FROM com_anterior AS c
     LEFT JOIN janela AS j USING (tipo, cnpj, data_referencia)
+    LEFT JOIN (SELECT cnpj, MIN(data) AS primeiro_pregao FROM precos_classe GROUP BY cnpj) AS ip USING (cnpj)
     """,
 ]
 
@@ -258,6 +265,7 @@ CONSULTA = f"""
         LEFT JOIN ajustes AS apn ON apn.cnpj = q.cnpj AND apn.classe = 'PN'
         WHERE coalesce(pon.preco, ppn.preco) IS NOT NULL
           AND q.data_contagem > CAST(data_corte AS DATE) - INTERVAL {MESES_CONTAGEM} MONTH
+          AND NOT q.antes_do_ipo
     ),
     base AS (
         SELECT k.*, c.data_acoes, c.data_contagem, c.fonte_acoes, c.origem_fator,
@@ -283,8 +291,8 @@ CONSULTA = f"""
            CASE WHEN patrimonio_liquido > 0 THEN divida_liquida / patrimonio_liquido END AS divida_liquida_pl,
            CASE WHEN patrimonio_liquido > 0 AND valor_mercado / patrimonio_liquido > {PVP_ALERTA}
                 THEN 'P/VP acima de {PVP_ALERTA}'
-                WHEN patrimonio_liquido > 0 AND valor_mercado / patrimonio_liquido < {PVP_ALERTA_MINIMO}
-                THEN 'P/VP abaixo de {PVP_ALERTA_MINIMO}' END AS alerta
+                WHEN volume_medio_diario > {GIRO_ALERTA} * valor_mercado
+                THEN 'volume diário acima de 50% do valor de mercado' END AS alerta
     FROM base
 """
 
