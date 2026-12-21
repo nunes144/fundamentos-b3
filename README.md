@@ -23,7 +23,7 @@ contábil. Por isso, um banco de dados.
 
 ## Regras do projeto
 
-1. **Só fonte oficial vira número:** balanços da CVM, preços da B3.
+1. **Só fonte oficial vira número:** balanços e formulários da CVM, preços da B3.
 2. **Nada de olhar o futuro:** toda consulta usa só o que estava público na data.
 3. **O código confere os dados:** cada carga passa por testes (ex.: ativo = passivo + patrimônio líquido).
 
@@ -35,7 +35,7 @@ contábil. Por isso, um banco de dados.
 | 2 | Carregar as demonstrações (balanço, resultado, caixa) em tabelas organizadas | feita |
 | 3 | Conferências de qualidade dos dados | feita |
 | 4 | Consultas "point-in-time": o que se sabia em cada data | feita |
-| 5 | Indicadores (margem, ROE, endividamento) e múltiplos com os preços da B3 | |
+| 5 | Indicadores (margem, ROE, endividamento) e múltiplos com os preços da B3 | feita |
 | 6 | Backtest de estratégias (valor, qualidade) sem viés de sobrevivência | |
 | 7 | Consultas e painel para o analista | |
 
@@ -185,6 +185,80 @@ LIMIT 10;
   Em janeiro de 2012 ainda não há 12 meses completos, provavelmente porque os dados abertos não trazem os
   balanços trimestrais de 2010 (são 33 arquivos de índice, e não 34): sem o acumulado até setembro de 2010,
   o 4º trimestre de 2010 não pode ser separado. Os testes de estratégia começam em 2013.
+- **Bancos e financeiras** usam outro plano de contas da CVM: o patrimônio líquido está na conta 2.05, 2.07
+  ou 2.08 (141 empresas), não na 2.03, e o lucro pode estar na 3.09 ou na 3.13. Por isso o patrimônio e o
+  lucro são buscados pelo **nome** da conta de nível 2 ("Patrimônio Líquido", "Lucro/Prejuízo ... do
+  Período"), e esses balanços ficam marcados como `plano_financeiro`. As somas de 12 meses são feitas em
+  decimal exato, para o resultado não variar de uma execução para outra.
 - **Normal × conservadora** em 30/06/2020: de 627 empresas, 25 têm um balanço diferente como "último
   conhecido" e 36 têm lucro de 12 meses diferente (6%). É o tamanho do efeito das correções tardias, que
   será medido no backtest.
+
+## Fase 5: preços, número de ações e indicadores
+
+```powershell
+python src/baixar_b3_fca.py             # cotações da B3 (COTAHIST), cadastro (FCA) e formulário de referência (FRE)
+python src/carregar_precos_cadastro.py  # tabela cotacoes e cadastros brutos
+python src/explorar_fre.py              # explora o FRE e guarda as tabelas brutas de capital social
+python src/montar_acoes.py              # ponte empresa-ação e número de ações de cada balanço
+python src/montar_indicadores.py        # valor de mercado e indicadores, com o teste de não olhar o futuro
+```
+
+| Dado | Fonte |
+|---|---|
+| Preço de fechamento, volume e número de distribuição de cada ação, todo pregão desde 2010 | **B3**, cotações históricas (COTAHIST) |
+| Códigos de negociação de cada empresa (a ponte CNPJ ↔ ação) | **CVM**, formulário cadastral (FCA) |
+| Número de ações de 2020 em diante | **CVM**, composição do capital dos balanços (DFP/ITR) |
+| Número de ações de 2010 a 2019 e ações em tesouraria | **CVM**, formulário de referência (FRE) |
+
+A consulta `indicadores_em(data, regra)` devolve, para cada empresa com ação negociada na data, **só com o
+que estava público**: valor de mercado, volume médio diário e os indicadores abaixo.
+
+```sql
+SELECT empresa, valor_mercado / 1e9 AS valor_mercado_bi, pl, pvp, roe
+FROM indicadores_em(DATE '2016-01-10', 'normal')
+WHERE alerta IS NULL
+ORDER BY valor_mercado DESC
+LIMIT 10;
+```
+
+| Indicador | Fórmula |
+|---|---|
+| Valor de mercado | ações ON em circulação × preço ON + ações PN × preço PN |
+| P/L | valor de mercado ÷ lucro 12 meses |
+| P/VP | valor de mercado ÷ patrimônio líquido |
+| EV/EBIT | (valor de mercado + dívida líquida) ÷ EBIT 12 meses |
+| ROE | lucro 12 meses ÷ patrimônio líquido |
+| Margens EBIT e líquida | EBIT ou lucro 12 meses ÷ receita 12 meses |
+| Dívida líquida ÷ patrimônio | (empréstimos de curto e longo prazo − caixa) ÷ patrimônio |
+
+Múltiplos só com denominador positivo (P/L de empresa com prejuízo fica vazio). Em bancos, dívida líquida,
+EV/EBIT e margem EBIT ficam vazios.
+
+**O que deu trabalho (e como cada problema apareceu nos dados).** O valor de mercado parece uma conta
+simples, preço × número de ações, mas cada parte escondia um problema. Todos foram achados por auditorias
+que procuram números impossíveis, investigados com scripts que só leem o banco
+(`investigar_indicadores.py`, `investigar_valor_mercado.py`) e corrigidos com uma regra explicada no código.
+
+1. **A ponte empresa ↔ ação estava incompleta.** O FCA não traz todos os códigos (faltavam VALE5, AMBV4,
+   SUZB5...). O código ISIN de cada papel tem o código do emissor nas posições 3 a 6 (BR**VALE**ACNPA3):
+   papéis do mesmo emissor de uma empresa da ponte entram também. Ganho: 55 códigos de 43 empresas.
+2. **O número de ações vem em unidades ou em milhares, sem aviso.** A hipótese de que segue a escala do
+   balanço foi **rejeitada**: nos balanços "em milhares", só 34,5% davam P/VP plausível lendo o número de
+   ações em milhares. A regra adotada usa o próprio P/VP: as duas leituras diferem 1.000 vezes e a faixa
+   plausível (0,1 a 20) cobre só 200 vezes, então no máximo uma cabe. O FRE, por sua vez, informa sempre
+   em unidades: quando o balanço está em milhares, o FRE é exatamente 1.000 vezes maior em 4.455 casos, e
+   o contrário aparece em 2.
+3. **Bancos com P/VP de 0,2.** Era o plano de contas financeiro (Fase 4). Depois da correção: Itaú com
+   P/VP 2,1 e ROE 20%; Bradesco com P/VP 0,8 e ROE 13,5%.
+4. **Antes de 2020 não existe número de ações nos balanços.** A composição do capital só aparece nos dados
+   abertos em 2020. Para 2010 a 2019, o número vem do FRE (cerca de 90% dos balanços de 2012 a 2019): o capital
+   integralizado (nunca o autorizado) menos a tesouraria, do FRE mais recente **cuja versão já tinha sido
+   entregue antes da 1ª versão do balanço**. Como o arquivo traz só a última versão do FRE, vale a data
+   de entrega dessa versão. Validação: de 2020 em diante, o FRE bate com o balanço (ou com ele × 1.000)
+   em 81% dos casos.
+5. **Desdobramentos e grupamentos.** Num grupamento de 50 para 1, o preço sobe 50 vezes de um pregão para
+   o outro, mas o número de ações só cai no documento seguinte. A soma da bolsa chegou a **R$ 106,8
+   trilhões** em 2018. A investigação achou Kepler Weber (50:1), Santander (55:1), Banco da Amazônia
+   (100:1). A correção usa um campo da B3 que separa evento de notícia: o **número de distribuição**, que
+   muda
