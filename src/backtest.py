@@ -23,6 +23,9 @@ de fora, ambas oficiais:
   - Selic acumulada no mês (Banco Central, série 4390 do SGS): o que rendia deixar o dinheiro sem risco.
     O índice de Sharpe mede o retorno acima da Selic por unidade de risco.
 
+A vantagem de cada carteira sobre o universo com peso igual (a referência certa, porque as carteiras também
+têm peso igual) é testada com a estatística t da diferença mensal: acima de 2, é difícil que seja só sorte.
+
 Três versões de cada carteira, para medir os dois efeitos que o projeto quer mostrar:
   - normal, sem viés:       a versão honesta (regra normal da Fase 4);
   - conservadora, sem viés: só usa um balanço depois da sua última versão (sem as correções tardias);
@@ -385,6 +388,29 @@ def main():
         WHERE c.regra = 'normal' AND c.variante = 'sem viés' AND c.estrategia = 'valor + qualidade'
           AND c.d = (SELECT MAX(d) FROM bt_datas)
         ORDER BY b.ev_ebit
+    """)
+
+    mostrar(banco, "8. A vantagem sobre o universo (peso igual) é real ou sorte? (normal, sem viés)", """
+        WITH excesso AS (
+            SELECT m.estrategia, m.d, m.d_seguinte, m.retorno, u.retorno AS retorno_universo,
+                   m.retorno - u.retorno AS excesso
+            FROM bt_mensal AS m
+            JOIN bt_mensal AS u ON u.regra = m.regra AND u.variante = m.variante AND u.d = m.d
+                 AND u.estrategia = 'universo (peso igual)'
+            WHERE m.regra = 'normal' AND m.variante = 'sem viés' AND m.estrategia <> 'universo (peso igual)'
+        ),
+        anual AS (
+            SELECT estrategia, year(d_seguinte) AS ano,
+                   exp(SUM(ln(1 + retorno))) - exp(SUM(ln(1 + retorno_universo))) AS diferenca
+            FROM excesso GROUP BY ALL
+        )
+        SELECT e.estrategia, COUNT(*) AS meses,
+               round(100 * 12 * AVG(e.excesso), 1) AS vantagem_media_ao_ano_pct,
+               round(AVG(e.excesso) / (stddev_samp(e.excesso) / sqrt(COUNT(*))), 2) AS estatistica_t,
+               round(100 * AVG(CASE WHEN e.excesso > 0 THEN 1 ELSE 0 END), 0) AS pct_meses_ganhando,
+               (SELECT COUNT(*) FILTER (WHERE a.diferenca > 0) || ' de ' || COUNT(*) FROM anual AS a
+                WHERE a.estrategia = e.estrategia) AS anos_ganhando
+        FROM excesso AS e GROUP BY e.estrategia ORDER BY vantagem_media_ao_ano_pct DESC
     """)
 
     banco.close()
