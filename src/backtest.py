@@ -473,6 +473,15 @@ def main():
         ORDER BY r.dividendos DESC LIMIT 15
     """)
 
+    mostrar(banco, "10. Empresas líquidas deixadas de fora por P/VP abaixo de 0,1 (contagem de ações antiga)", f"""
+        SELECT left(any_value(empresa), 30) AS empresa, MIN(d) AS primeiro_mes, MAX(d) AS ultimo_mes,
+               COUNT(*) AS meses, round(MIN(pvp), 3) AS menor_pvp, round(MAX(pvp), 3) AS maior_pvp,
+               round(MAX(valor_mercado) / 1e9, 2) AS maior_valor_mercado_bi
+        FROM bt_base
+        WHERE regra = 'normal' AND alerta LIKE 'P/VP abaixo%' AND volume_medio_diario >= {VOLUME_MINIMO}
+        GROUP BY cnpj ORDER BY primeiro_mes
+    """)
+
     banco.close()
     print(f"\nTabelas bt_datas, bt_base, bt_retornos, bt_carteiras, bt_mensal, bt_referencias, bt_resumo e"
           f" bt_resumo_preco salvas em {BANCO}")

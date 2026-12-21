@@ -49,8 +49,12 @@
    Em bancos e outras financeiras (plano_financeiro) não existe dívida líquida nem EBIT no sentido usual:
    dívida líquida, EV/EBIT, margem EBIT e dívida líquida / patrimônio ficam vazios.
 
-   Coluna alerta: 'P/VP acima de 100' marca números que nenhuma empresa real tem (quase sempre um número de
-   ações ou um patrimônio errado no documento original). O backtest deve deixar essas linhas de fora.
+   Coluna alerta: marca números que nenhuma empresa real tem. O backtest deixa essas linhas de fora.
+     - 'P/VP acima de 100': quase sempre um número de ações ou um patrimônio errado no documento original;
+     - 'P/VP abaixo de 0.1': quase sempre um número de ações antigo, menor que o real. Acontece logo depois
+       de um IPO ou de uma emissão grande de ações: até sair o balanço seguinte, a última contagem conhecida
+       é a de antes da oferta. Foi o que a auditoria de dividendos encontrou (Auren, Armac, Kora, GPS em 2021,
+       com valor de mercado perto de zero e "dividendos" de milhares de % ao mês).
 
    Volumes são somados em DECIMAL (exato), para o resultado não variar entre execuções.
 
@@ -71,6 +75,7 @@ SALTO_EVENTO = 1.25  # salto de preço (para cima ou para baixo) que, com mudan�
 DIAS_ENTRE_PREGOES = 30  # o salto só conta entre pregões com no máximo 30 dias de distância
 MESES_CONTAGEM = 24  # número de ações com mais de 24 meses não é usado
 PVP_ALERTA = 100
+PVP_ALERTA_MINIMO = 0.1  # o mesmo limite de baixo da FAIXA_PVP
 
 TABELAS = [
     """
@@ -277,7 +282,9 @@ CONSULTA = f"""
            CASE WHEN receita_12m > 0 THEN lucro_12m / receita_12m END AS margem_liquida,
            CASE WHEN patrimonio_liquido > 0 THEN divida_liquida / patrimonio_liquido END AS divida_liquida_pl,
            CASE WHEN patrimonio_liquido > 0 AND valor_mercado / patrimonio_liquido > {PVP_ALERTA}
-                THEN 'P/VP acima de {PVP_ALERTA}' END AS alerta
+                THEN 'P/VP acima de {PVP_ALERTA}'
+                WHEN patrimonio_liquido > 0 AND valor_mercado / patrimonio_liquido < {PVP_ALERTA_MINIMO}
+                THEN 'P/VP abaixo de {PVP_ALERTA_MINIMO}' END AS alerta
     FROM base
 """
 
