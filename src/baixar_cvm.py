@@ -12,11 +12,16 @@ baixa de novo os 2 últimos anos a cada execução; os anos antigos só são bai
 Cada download fica registrado em data/cvm/registro_downloads.json, com a data e a hora: saber QUANDO
 os dados foram obtidos faz parte de um banco "point-in-time".
 
-Grava: data/cvm/zips/*.zip e os CSV extraídos em data/cvm/dfp/<ano>/ e data/cvm/itr/<ano>/.
+Por fim, padroniza o texto de todos os CSV para UTF-8. A CVM grava a maioria no padrão do Windows
+(cp1252, que tem caracteres como o travessão "–"), e o leitor do banco de dados exige um padrão único.
+Arquivos já em UTF-8 ficam como estão; os zips originais continuam guardados sem alteração.
+
+Grava: data/cvm/zips/*.zip e os CSV extraídos (em UTF-8) em data/cvm/dfp/<ano>/ e data/cvm/itr/<ano>/.
 
 Uso:
     python src/baixar_cvm.py
 """
+import glob
 import json
 import os
 import time
@@ -54,6 +59,24 @@ def baixar(url, destino):
     raise SystemExit(f"Não consegui baixar {url}. Confira a internet e rode de novo.")
 
 
+def padronizar_utf8(pasta):
+    """Regrava em UTF-8 todo CSV que ainda não estiver em UTF-8. Devolve quantos arquivos foram convertidos."""
+    convertidos = 0
+    for caminho in glob.glob(f"{pasta}/*/*/*.csv"):
+        with open(caminho, "rb") as arquivo:
+            conteudo = arquivo.read()
+        try:
+            conteudo.decode("utf-8")
+            continue                                   # já está em UTF-8
+        except UnicodeDecodeError:
+            texto = conteudo.decode("cp1252", errors="replace")
+        with open(caminho + ".tmp", "w", encoding="utf-8", newline="") as arquivo:
+            arquivo.write(texto)
+        os.replace(caminho + ".tmp", caminho)
+        convertidos += 1
+    return convertidos
+
+
 def main():
     ano_atual = date.today().year
     os.makedirs(f"{PASTA}/zips", exist_ok=True)
@@ -80,6 +103,9 @@ def main():
                 quantos = len(pacote.namelist())
             registro[nome] = datetime.now().strftime("%Y-%m-%d %H:%M")
             print(f"  {ano}: {tamanho:5.1f} MB, {quantos} arquivos CSV")
+
+    print("\nPadronizando o texto dos CSV para UTF-8 (só na primeira vez demora alguns minutos)...")
+    print(f"  arquivos convertidos: {padronizar_utf8(PASTA)}")
 
     with open(caminho_registro, "w", encoding="utf-8") as arquivo:
         json.dump(registro, arquivo, indent=2, sort_keys=True)

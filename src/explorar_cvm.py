@@ -36,7 +36,7 @@ def main():
     print(f"Arquivos de índice encontrados: {len(indices)}")
 
     banco = duckdb.connect(BANCO)
-    # read_csv lê todos os índices de uma vez: separador ";", acentos no padrão latin-1.
+    # read_csv lê todos os índices de uma vez: separador ";", texto em UTF-8 (padronizado no download).
     # filename=true guarda de qual arquivo veio cada linha (para sabermos se é DFP ou ITR).
     banco.execute(f"""
         CREATE OR REPLACE TABLE documentos AS
@@ -49,7 +49,7 @@ def main():
             CAST(VERSAO AS INTEGER)      AS versao,
             CAST(DT_RECEB AS DATE)       AS data_recebimento,
             CAST(ID_DOC AS INTEGER)      AS id_documento
-        FROM read_csv('{PASTA}/*/*/*_cia_aberta_????.csv', sep=';', header=true, encoding='latin-1',
+        FROM read_csv('{PASTA}/*/*/*_cia_aberta_????.csv', sep=';', header=true, encoding='utf-8',
                       all_varchar=true, filename=true, union_by_name=true)
     """)
     print("Colunas da tabela documentos:")
@@ -114,7 +114,7 @@ def main():
             perguntar(banco, "8. O balanço (ativo consolidado) traz só a versão mais recente de cada documento?", f"""
                 SELECT COUNT(*) AS documentos, SUM(CASE WHEN versoes > 1 THEN 1 ELSE 0 END) AS com_varias_versoes
                 FROM (SELECT CNPJ_CIA, DT_REFER, COUNT(DISTINCT VERSAO) AS versoes
-                      FROM read_csv('{balanco[0]}', sep=';', header=true, encoding='latin-1', all_varchar=true)
+                      FROM read_csv('{balanco[0]}', sep=';', header=true, encoding='utf-8', all_varchar=true)
                       GROUP BY CNPJ_CIA, DT_REFER)
             """)
 
