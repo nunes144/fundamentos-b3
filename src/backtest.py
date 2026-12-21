@@ -10,18 +10,20 @@ Como funciona, mês a mês, de janeiro de 2013 até hoje:
        - qualidade:          maior ROE;
        - valor + qualidade:  menor soma das duas posições (EV/EBIT e ROE), como a "fórmula mágica";
      e duas referências do próprio universo: peso igual e peso pelo valor de mercado.
-  4. Retorno de cada ação até a próxima data de formação: preço de fechamento da classe mais negociada
-     (ON ou PN), ajustado por desdobramentos e grupamentos (tabela eventos). Ação que para de negociar
-     fica com o último preço do mês (uma falência entra como perda, uma oferta de compra pelo preço pago).
+  4. Retorno de cada ação até a próxima data de formação = retorno de preço + dividendos:
+       - preço: fechamento da classe mais negociada (ON ou PN), ajustado por desdobramentos e grupamentos
+         (tabela eventos). Ação que para de negociar fica com o último preço do mês (uma falência entra
+         como perda, uma oferta de compra pelo preço pago);
+       - dividendos: o que a empresa pagou no trimestre do mês (tabela dividendos, da DFC), dividido por 3
+         e pelo valor de mercado na data de formação. Isso é medida de retorno, não critério de escolha:
+         pode vir de um balanço divulgado depois, sem olhar o futuro nas decisões.
   5. Custo de negociação: 0,5% sobre a parte da carteira trocada no mês (compra + venda).
 
-Limitação importante: os preços da B3 não incluem dividendos. Todos os retornos (estratégias e universo)
-são só de preço, e por isso a comparação justa é com o universo calculado do mesmo jeito. Duas referências
-de fora, ambas oficiais:
-  - BOVA11, o fundo de índice que replica o Ibovespa (cotação da B3): reinveste os dividendos, então fica
-    em vantagem sobre as carteiras só de preço;
+Duas referências de fora, ambas oficiais:
+  - BOVA11, o fundo de índice que replica o Ibovespa (cotação da B3), que reinveste os dividendos;
   - Selic acumulada no mês (Banco Central, série 4390 do SGS): o que rendia deixar o dinheiro sem risco.
     O índice de Sharpe mede o retorno acima da Selic por unidade de risco.
+O resultado só de preço continua calculado (coluna retorno_preco), para mostrar quanto vem dos dividendos.
 
 A vantagem de cada carteira sobre o universo com peso igual (a referência certa, porque as carteiras também
 têm peso igual) é testada com a estatística t da diferença mensal: acima de 2, é difícil que seja só sorte.
@@ -34,6 +36,7 @@ Três versões de cada carteira, para medir os dois efeitos que o projeto quer m
 Uso:
     python src/backtest.py            # tudo (o passo 2 demora de 5 a 15 minutos)
     python src/backtest.py --reusar   # reaproveita os indicadores já calculados (bt_base) e refaz o resto
+Antes: python src/montar_dividendos.py (tabela dividendos)
 """
 import json
 import os
@@ -98,7 +101,7 @@ def montar(banco, reusar):
             FROM bt_datas AS x, LATERAL (SELECT * FROM indicadores_em(x.d, '{regra}')) AS i
         """)
 
-    print("3/6 Retorno de cada ação até a próxima data...")
+    print("3/6 Retorno de cada ação até a próxima data (preço + dividendos)...")
     banco.execute(f"""
         CREATE OR REPLACE TABLE bt_retornos AS
         WITH pares AS (
@@ -135,13 +138,29 @@ def montar(banco, reusar):
             JOIN inicio AS i USING (d, cnpj)
             JOIN eventos AS e ON e.cnpj = f.cnpj AND e.classe = i.classe AND e.data > f.d AND e.data <= f.data_fim
             GROUP BY ALL
+        ),
+        dividendos_mes AS (
+            SELECT p.d, p.cnpj, dv.pago_no_trimestre / 3 AS pago_no_mes
+            FROM pares AS p
+            JOIN dividendos AS dv ON dv.cnpj = p.cnpj
+                 AND dv.trimestre_fim = last_day(date_trunc('quarter', p.d_seguinte) + INTERVAL 2 MONTH)
+        ),
+        valor_mercado AS (
+            SELECT d, cnpj, MAX(valor_mercado) FILTER (WHERE regra = 'normal') AS valor_mercado
+            FROM bt_base GROUP BY d, cnpj
+        ),
+        juntos AS (
+            SELECT i.d, i.d_seguinte, i.cnpj, i.classe, i.preco_inicio, f.preco_fim, f.data_fim,
+                   coalesce(a.fator, 1) AS fator_eventos,
+                   coalesce(f.preco_fim * coalesce(a.fator, 1) / i.preco_inicio - 1, 0) AS retorno_preco,
+                   coalesce(dm.pago_no_mes / nullif(vm.valor_mercado, 0), 0) AS dividendos
+            FROM inicio AS i
+            LEFT JOIN fim AS f USING (d, cnpj)
+            LEFT JOIN ajuste AS a USING (d, cnpj)
+            LEFT JOIN dividendos_mes AS dm USING (d, cnpj)
+            LEFT JOIN valor_mercado AS vm USING (d, cnpj)
         )
-        SELECT i.d, i.d_seguinte, i.cnpj, i.classe, i.preco_inicio, f.preco_fim, f.data_fim,
-               coalesce(a.fator, 1) AS fator_eventos,
-               coalesce(f.preco_fim * coalesce(a.fator, 1) / i.preco_inicio - 1, 0) AS retorno
-        FROM inicio AS i
-        LEFT JOIN fim AS f USING (d, cnpj)
-        LEFT JOIN ajuste AS a USING (d, cnpj)
+        SELECT *, retorno_preco + dividendos AS retorno FROM juntos
     """)
 
     print("4/6 Carteiras...")
@@ -196,7 +215,9 @@ def montar(banco, reusar):
         CREATE OR REPLACE TABLE bt_mensal AS
         WITH bruto AS (
             SELECT c.regra, c.variante, c.estrategia, c.d, x.d_seguinte, COUNT(*) AS acoes,
-                   SUM(c.peso * r.retorno) AS retorno_bruto
+                   SUM(c.peso * r.retorno) AS retorno_bruto,
+                   SUM(c.peso * r.retorno_preco) AS retorno_bruto_preco,
+                   SUM(c.peso * r.dividendos) AS dividendos
             FROM bt_carteiras AS c
             JOIN bt_datas AS x USING (d)
             JOIN bt_retornos AS r USING (d, cnpj)
@@ -213,7 +234,8 @@ def montar(banco, reusar):
                   AND p.cnpj = c.cnpj AND p.d = x.d_anterior
             GROUP BY ALL
         )
-        SELECT b.*, g.giro, b.retorno_bruto - {CUSTO} * g.giro AS retorno
+        SELECT b.*, g.giro, b.retorno_bruto - {CUSTO} * g.giro AS retorno,
+               b.retorno_bruto_preco - {CUSTO} * g.giro AS retorno_preco
         FROM bruto AS b JOIN giro AS g USING (regra, variante, estrategia, d)
     """)
 
@@ -251,7 +273,7 @@ def montar(banco, reusar):
 
 RESUMO = """
     WITH series AS (
-        SELECT regra, variante, estrategia, d, retorno, giro, acoes FROM bt_mensal
+        SELECT regra, variante, estrategia, d, {coluna} AS retorno, giro, acoes FROM bt_mensal
         UNION ALL
         SELECT 'normal', 'sem viés', 'BOVA11 (Ibovespa, com dividendos)', d, bova11, NULL, NULL
         FROM bt_referencias WHERE bova11 IS NOT NULL
@@ -287,9 +309,12 @@ def main():
     banco = duckdb.connect(BANCO)
     if not banco.sql("SELECT * FROM duckdb_functions() WHERE function_name = 'indicadores_em'").fetchall():
         raise SystemExit("Falta a consulta indicadores_em. Rode antes: python src/montar_indicadores.py")
+    if not banco.sql("SELECT * FROM duckdb_tables() WHERE table_name = 'dividendos'").fetchall():
+        raise SystemExit("Falta a tabela dividendos. Rode antes: python src/montar_dividendos.py")
     print(f"0/6 Selic mensal do Banco Central: {baixar_selic()} meses")
     montar(banco, reusar="--reusar" in sys.argv)
-    banco.execute(f"CREATE OR REPLACE TABLE bt_resumo AS {RESUMO}")
+    banco.execute(f"CREATE OR REPLACE TABLE bt_resumo AS {RESUMO.format(coluna='retorno')}")
+    banco.execute(f"CREATE OR REPLACE TABLE bt_resumo_preco AS {RESUMO.format(coluna='retorno_preco')}")
 
     mostrar(banco, "1. Universo e tamanho das carteiras (versão honesta: normal, sem viés), por ano", """
         SELECT year(d) AS ano, COUNT(DISTINCT d) AS meses,
@@ -301,28 +326,51 @@ def main():
         GROUP BY ano ORDER BY ano
     """)
 
-    mostrar(banco, "2. Resultado (normal, sem viés), retornos só de preço, depois dos custos", """
+    mostrar(banco, "2. Resultado (normal, sem viés), retorno total (preço + dividendos), depois dos custos", """
         SELECT estrategia, meses, retorno_ao_ano_pct, volatilidade_pct, maior_queda_pct, sharpe,
                retorno_total_pct, acoes_media, giro_medio_pct
         FROM bt_resumo WHERE regra = 'normal' AND variante = 'sem viés'
         ORDER BY retorno_ao_ano_pct DESC
     """)
 
-    mostrar(banco, "3. Retorno em cada ano, % (normal, sem viés)", """
-        SELECT year(d_seguinte) AS ano,
-               round(100 * (exp(SUM(ln(1 + retorno)) FILTER (WHERE estrategia = 'valor')) - 1), 1) AS valor,
-               round(100 * (exp(SUM(ln(1 + retorno)) FILTER (WHERE estrategia = 'qualidade')) - 1), 1) AS qualidade,
-               round(100 * (exp(SUM(ln(1 + retorno)) FILTER (WHERE estrategia = 'valor + qualidade')) - 1), 1)
-                   AS combinada,
-               round(100 * (exp(SUM(ln(1 + retorno)) FILTER (WHERE estrategia = 'universo (peso igual)')) - 1), 1)
-                   AS universo_igual,
-               round(100 * (exp(SUM(ln(1 + retorno))
-                     FILTER (WHERE estrategia = 'universo (peso por valor de mercado)')) - 1), 1) AS universo_valor,
-               (SELECT round(100 * (exp(SUM(ln(1 + r.bova11))) - 1), 1) FROM bt_referencias AS r
-                WHERE year(r.d_seguinte) = year(m.d_seguinte)) AS bova11,
-               (SELECT round(100 * (exp(SUM(ln(1 + r.selic))) - 1), 1) FROM bt_referencias AS r
-                WHERE year(r.d_seguinte) = year(m.d_seguinte)) AS selic
-        FROM bt_mensal AS m WHERE regra = 'normal' AND variante = 'sem viés'
+    mostrar(banco, "2b. Quanto vem dos dividendos (retorno ao ano, %, normal, sem viés)", """
+        SELECT t.estrategia, p.retorno_ao_ano_pct AS so_preco, t.retorno_ao_ano_pct AS com_dividendos,
+               round(t.retorno_ao_ano_pct - p.retorno_ao_ano_pct, 1) AS diferenca,
+               (SELECT round(100 * 12 * AVG(m.dividendos), 1) FROM bt_mensal AS m
+                WHERE m.regra = t.regra AND m.variante = t.variante AND m.estrategia = t.estrategia)
+                   AS dividendos_ao_ano_pct,
+               p.sharpe AS sharpe_so_preco, t.sharpe AS sharpe_com_dividendos
+        FROM bt_resumo AS t JOIN bt_resumo_preco AS p USING (regra, variante, estrategia)
+        WHERE t.regra = 'normal' AND t.variante = 'sem viés'
+          AND t.estrategia NOT LIKE 'BOVA11%' AND t.estrategia <> 'Selic'
+        ORDER BY com_dividendos DESC
+    """)
+
+    mostrar(banco, "3. Retorno em cada ano, % (normal, sem viés, com dividendos)", """
+        WITH anual AS (
+            SELECT year(d_seguinte) AS ano, estrategia, exp(SUM(ln(1 + retorno))) - 1 AS r
+            FROM bt_mensal WHERE regra = 'normal' AND variante = 'sem viés' GROUP BY ALL
+            UNION ALL
+            SELECT year(d_seguinte), 'bova11', exp(SUM(ln(1 + bova11))) - 1
+            FROM bt_referencias WHERE bova11 IS NOT NULL GROUP BY ALL
+            UNION ALL
+            SELECT year(d_seguinte), 'selic', exp(SUM(ln(1 + selic))) - 1
+            FROM bt_referencias WHERE selic IS NOT NULL GROUP BY ALL
+        )
+        SELECT ano,
+               round(100 * MAX(r) FILTER (WHERE estrategia = 'valor'), 1) AS valor,
+               round(100 * MAX(r) FILTER (WHERE estrategia = 'qualidade'), 1) AS qualidade,
+               round(100 * MAX(r) FILTER (WHERE estrategia = 'valor + qualidade'), 1) AS combinada,
+               round(100 * MAX(r) FILTER (WHERE estrategia = 'universo (peso igual)'), 1) AS universo_igual,
+               round(100 * MAX(r) FILTER (WHERE estrategia = 'universo (peso por valor de mercado)'), 1)
+                   AS universo_valor,
+               round(100 * MAX(r) FILTER (WHERE estrategia = 'bova11'), 1) AS bova11,
+               round(100 * MAX(r) FILTER (WHERE estrategia = 'selic'), 1) AS selic,
+               round(100 * (MAX(r) FILTER (WHERE estrategia = 'bova11')
+                     - MAX(r) FILTER (WHERE estrategia = 'universo (peso por valor de mercado)')), 1)
+                   AS bova11_menos_universo_valor
+        FROM anual
+        WHERE ano IN (SELECT year(d_seguinte) FROM bt_mensal)
         GROUP BY ano ORDER BY ano
     """)
 
@@ -342,13 +390,13 @@ def main():
         GROUP BY estrategia ORDER BY estrategia
     """)
 
-    mostrar(banco, "5. Auditoria: os 15 maiores retornos mensais e o maior salto de um pregão para o outro no mês", f"""
+    mostrar(banco, "5. Auditoria: os 15 maiores retornos mensais de preço e o maior salto de um pregão para o outro", f"""
         WITH maiores AS (
             SELECT r.*, b.empresa
             FROM bt_retornos AS r
             JOIN bt_base AS b ON b.regra = 'normal' AND b.d = r.d AND b.cnpj = r.cnpj
             WHERE b.alerta IS NULL AND b.volume_medio_diario >= {VOLUME_MINIMO}
-            ORDER BY abs(r.retorno) DESC LIMIT 15
+            ORDER BY abs(r.retorno_preco) DESC LIMIT 15
         ),
         diarios AS (
             SELECT m.d, m.cnpj, pc.data, pc.ticker, pc.preco, pc.distribuicao,
@@ -363,12 +411,12 @@ def main():
             SELECT * FROM diarios WHERE salto IS NOT NULL
             QUALIFY row_number() OVER (PARTITION BY d, cnpj ORDER BY abs(ln(salto)) DESC) = 1
         )
-        SELECT left(m.empresa, 26) AS empresa, m.d, round(100 * m.retorno, 1) AS retorno_pct,
+        SELECT left(m.empresa, 26) AS empresa, m.d, round(100 * m.retorno_preco, 1) AS retorno_pct,
                round(m.fator_eventos, 3) AS fator_eventos, p.data AS dia_do_salto,
                round(p.salto, 3) AS salto, p.distribuicao_anterior || '->' || p.distribuicao AS distribuicao,
                p.ticker_anterior || '->' || p.ticker AS ticker
         FROM maiores AS m LEFT JOIN pior_dia AS p USING (d, cnpj)
-        ORDER BY abs(m.retorno) DESC
+        ORDER BY abs(m.retorno_preco) DESC
     """)
 
     mostrar(banco, "6. Quantas ações do universo pararam de negociar durante o mês (ficaram com o último preço)", f"""
@@ -413,8 +461,21 @@ def main():
         FROM excesso AS e GROUP BY e.estrategia ORDER BY vantagem_media_ao_ano_pct DESC
     """)
 
+    mostrar(banco, "9. Auditoria dos dividendos: os 15 maiores rendimentos de um mês (universo)", f"""
+        SELECT left(b.empresa, 30) AS empresa, r.d, round(100 * r.dividendos, 1) AS dividendos_mes_pct,
+               round(dv.pago_no_trimestre / 1e9, 2) AS pago_trimestre_bi, round(b.valor_mercado / 1e9, 1) AS valor_mercado_bi,
+               round(100 * r.retorno_preco, 1) AS retorno_preco_pct
+        FROM bt_retornos AS r
+        JOIN bt_base AS b ON b.regra = 'normal' AND b.d = r.d AND b.cnpj = r.cnpj
+        LEFT JOIN dividendos AS dv ON dv.cnpj = r.cnpj
+             AND dv.trimestre_fim = last_day(date_trunc('quarter', r.d_seguinte) + INTERVAL 2 MONTH)
+        WHERE b.alerta IS NULL AND b.volume_medio_diario >= {VOLUME_MINIMO}
+        ORDER BY r.dividendos DESC LIMIT 15
+    """)
+
     banco.close()
-    print(f"\nTabelas bt_datas, bt_base, bt_retornos, bt_carteiras, bt_mensal, bt_referencias e bt_resumo salvas em {BANCO}")
+    print(f"\nTabelas bt_datas, bt_base, bt_retornos, bt_carteiras, bt_mensal, bt_referencias, bt_resumo e"
+          f" bt_resumo_preco salvas em {BANCO}")
     print("Projeto de estudo: resultado passado não garante resultado futuro e nada aqui é recomendação.")
 
 
