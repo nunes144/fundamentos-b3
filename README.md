@@ -32,7 +32,7 @@ contábil. Por isso, um banco de dados.
 | Fase | Conteúdo | Situação |
 |---|---|---|
 | 1 | Baixar os balanços da CVM (DFP e ITR, 2010 em diante), criar o banco e explorar os documentos | feita |
-| 2 | Carregar as demonstrações (balanço, resultado, caixa) em tabelas organizadas | |
+| 2 | Carregar as demonstrações (balanço, resultado, caixa) em tabelas organizadas | feita |
 | 3 | Conferências de qualidade dos dados | |
 | 4 | Consultas "point-in-time": o que se sabia em cada data | |
 | 5 | Indicadores (margem, ROE, endividamento) e múltiplos com os preços da B3 | |
@@ -45,6 +45,10 @@ contábil. Por isso, um banco de dados.
 python src/baixar_cvm.py      # baixa os zips de DFP (anual) e ITR (trimestral) desde 2010
 python src/explorar_cvm.py    # cria o banco data/fundamentos.duckdb e explora os documentos com SQL
 ```
+
+Os CSV da CVM vêm em codificações diferentes (a maioria no padrão do Windows, cp1252) e não usam aspas
+para delimitar campos (há contas como `"Swaps" não realizados`). O download padroniza tudo em UTF-8, e a
+leitura trata aspas como texto comum.
 
 | Dado | Fonte |
 |---|---|
@@ -67,3 +71,30 @@ python src/explorar_cvm.py    # cria o banco data/fundamentos.duckdb e explora o
 
 **Tecnologia:** [DuckDB](https://duckdb.org), um banco de dados SQL que roda dentro do Python, sem
 servidor, guardado num único arquivo; lê os CSV da CVM direto com SQL.
+
+## Fase 2: as demonstrações no banco
+
+```powershell
+python src/carregar_demonstracoes.py   # cria as tabelas balancos e contas (cerca de 1,5 minuto)
+```
+
+| Tabela | Uma linha por... | Linhas |
+|---|---|---|
+| `documentos` | versão de balanço entregue à CVM (Fase 1) | — |
+| `balancos` | balanço (empresa + anual/trimestral + data), com a data da 1ª e da última versão | 42.846 |
+| `contas` | número de um balanço (ex.: receita da empresa X no 2º tri de 2023), em reais | 11,4 milhões |
+
+**Decisões.** Usa o balanço consolidado (a empresa com as controladas); o individual entra só quando não há
+consolidado. Todos os valores em reais (a CVM informa parte deles em milhares). Só entra o exercício atual
+de cada balanço: a coluna de comparação com o ano anterior é descartada, porque o mesmo número já vem no
+balanço anterior. Na DRE trimestral ficam o trimestre e o acumulado do ano, com as datas de início e fim.
+
+**Conferências.**
+- 99,99% dos balanços do índice têm números carregados (faltam 5 de 42.846).
+- Em 100% dos balanços, a versão dos números é a última versão do índice: confirma que a CVM guarda só os
+  números da versão mais recente.
+- **Tamanho da limitação das versões:** 20% dos balanços anuais e 10% dos trimestrais foram corrigidos
+  depois da 1ª versão; corrigidos mais de 90 dias depois, 4,0% dos anuais (437) e 2,2% dos trimestrais (715).
+  Para esses, o número que temos pode não ser o que o mercado viu na época.
+- Exemplo, Embraer em 2025 (R$ milhões): ativo total 71.092; patrimônio líquido 20.975; receita 41.883;
+  resultado antes do financeiro e dos tributos 3.348; lucro 1.992.
