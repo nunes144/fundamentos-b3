@@ -16,8 +16,12 @@ Como funciona, mês a mês, de janeiro de 2013 até hoje:
   5. Custo de negociação: 0,5% sobre a parte da carteira trocada no mês (compra + venda).
 
 Limitação importante: os preços da B3 não incluem dividendos. Todos os retornos (estratégias e universo)
-são só de preço, e por isso a comparação justa é com o universo calculado do mesmo jeito. O Ibovespa
-aparece como referência, mas é um índice de retorno total (reinveste dividendos): fica em vantagem.
+são só de preço, e por isso a comparação justa é com o universo calculado do mesmo jeito. Duas referências
+de fora, ambas oficiais:
+  - BOVA11, o fundo de índice que replica o Ibovespa (cotação da B3): reinveste os dividendos, então fica
+    em vantagem sobre as carteiras só de preço;
+  - Selic acumulada no mês (Banco Central, série 4390 do SGS): o que rendia deixar o dinheiro sem risco.
+    O índice de Sharpe mede o retorno acima da Selic por unidade de risco.
 
 Três versões de cada carteira, para medir os dois efeitos que o projeto quer mostrar:
   - normal, sem viés:       a versão honesta (regra normal da Fase 4);
@@ -25,8 +29,15 @@ Três versões de cada carteira, para medir os dois efeitos que o projeto quer m
   - normal, COM viés:       o erro clássico: o universo só com as empresas que ainda existem hoje.
 
 Uso:
-    python src/backtest.py
+    python src/backtest.py            # tudo (o passo 2 demora de 5 a 15 minutos)
+    python src/backtest.py --reusar   # reaproveita os indicadores já calculados (bt_base) e refaz o resto
 """
+import json
+import os
+import sys
+import urllib.request
+from datetime import date
+
 import duckdb
 
 BANCO = "data/fundamentos.duckdb"
@@ -35,6 +46,21 @@ VOLUME_MINIMO = 1e6   # R$ por dia, média de 30 dias
 FRACAO = 0.2          # carteira = melhor quinto do universo
 CUSTO = 0.005         # sobre a fração da carteira trocada no mês
 DIAS_PRECO = 10
+SELIC_URL = ("https://api.bcb.gov.br/dados/serie/bcdata.sgs.4390/dados?formato=json"
+             "&dataInicial=01/01/2013&dataFinal={hoje}")
+SELIC_ARQUIVO = "data/bcb/selic_mensal.json"
+
+
+def baixar_selic():
+    """Selic acumulada no mês (% ao mês), do Banco Central. Baixa de novo a cada execução."""
+    os.makedirs(os.path.dirname(SELIC_ARQUIVO), exist_ok=True)
+    url = SELIC_URL.format(hoje=date.today().strftime("%d/%m/%Y"))
+    pedido = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(pedido, timeout=60) as resposta:
+        dados = json.load(resposta)
+    with open(SELIC_ARQUIVO, "w", encoding="utf-8") as arquivo:
+        json.dump(dados, arquivo)
+    return len(dados)
 
 
 def mostrar(banco, titulo, sql, max_rows=60):
@@ -42,7 +68,7 @@ def mostrar(banco, titulo, sql, max_rows=60):
     banco.sql(sql).show(max_rows=max_rows, max_width=250)
 
 
-def montar(banco):
+def montar(banco, reusar):
     print("1/6 Datas de formação (último pregão de cada mês)...")
     banco.execute(f"""
         CREATE OR REPLACE TABLE bt_datas AS
@@ -52,9 +78,15 @@ def montar(banco):
         SELECT d, lag(d) OVER (ORDER BY d) AS d_anterior, lead(d) OVER (ORDER BY d) AS d_seguinte FROM fins
     """)
 
-    print("2/6 Indicadores em cada data, nas duas regras (a parte demorada)...")
-    banco.execute("DROP TABLE IF EXISTS bt_base")
-    for regra in ("normal", "conservadora"):
+    existe = banco.sql("SELECT * FROM duckdb_tables() WHERE table_name = 'bt_base'").fetchall()
+    if reusar and existe:
+        print("2/6 Indicadores: reaproveitando a tabela bt_base já calculada")
+        regras = ()
+    else:
+        print("2/6 Indicadores em cada data, nas duas regras (a parte demorada)...")
+        banco.execute("DROP TABLE IF EXISTS bt_base")
+        regras = ("normal", "conservadora")
+    for regra in regras:
         criar = "CREATE TABLE bt_base AS" if regra == "normal" else "INSERT INTO bt_base"
         banco.execute(f"""
             {criar}
@@ -182,18 +214,35 @@ def montar(banco):
         FROM bruto AS b JOIN giro AS g USING (regra, variante, estrategia, d)
     """)
 
-    print("6/6 Ibovespa como referência...")
+    print("6/6 Referências: BOVA11 (cotações da B3) e Selic (Banco Central)...")
+    banco.execute("""
+        CREATE OR REPLACE TABLE bt_bova11 AS
+        SELECT CAST(strptime(substr(linha, 3, 8), '%Y%m%d') AS DATE) AS data,
+               CAST(substr(linha, 109, 13) AS BIGINT) / 100.0 / CAST(substr(linha, 211, 7) AS INTEGER) AS preco
+        FROM read_csv('data/b3/COTAHIST_A*.TXT', header=false, columns={'linha': 'VARCHAR'},
+                      delim='\t', quote='', escape='', auto_detect=false)
+        WHERE substr(linha, 1, 2) = '01' AND trim(substr(linha, 13, 12)) = 'BOVA11'
+          AND substr(linha, 25, 3) = '010'
+    """)
     banco.execute(f"""
-        CREATE OR REPLACE TABLE bt_ibovespa AS
-        WITH precos AS (
+        CREATE OR REPLACE TABLE bt_referencias AS
+        WITH bova AS (
             SELECT x.d, x.d_seguinte,
-                   (SELECT arg_max(preco_fechamento, data) FROM cotacoes
-                    WHERE ticker = 'IBOV11' AND data > x.d - INTERVAL {DIAS_PRECO} DAY AND data <= x.d) AS inicio,
-                   (SELECT arg_max(preco_fechamento, data) FROM cotacoes
-                    WHERE ticker = 'IBOV11' AND data > x.d AND data <= x.d_seguinte) AS fim
+                   (SELECT arg_max(preco, data) FROM bt_bova11
+                    WHERE data > x.d - INTERVAL {DIAS_PRECO} DAY AND data <= x.d) AS inicio,
+                   (SELECT arg_max(preco, data) FROM bt_bova11
+                    WHERE data > x.d AND data <= x.d_seguinte) AS fim
             FROM bt_datas AS x WHERE x.d_seguinte IS NOT NULL
+        ),
+        selic AS (
+            SELECT CAST(strptime(data, '%d/%m/%Y') AS DATE) AS mes, CAST(valor AS DOUBLE) / 100 AS taxa
+            FROM read_json('{SELIC_ARQUIVO}', format = 'array', columns = {{'data': 'VARCHAR', 'valor': 'VARCHAR'}})
         )
-        SELECT d, d_seguinte, fim / inicio - 1 AS retorno FROM precos WHERE inicio > 0 AND fim > 0
+        SELECT b.d, b.d_seguinte,
+               CASE WHEN b.inicio > 0 AND b.fim > 0 THEN b.fim / b.inicio - 1 END AS bova11,
+               s.taxa AS selic
+        FROM bova AS b
+        LEFT JOIN selic AS s ON s.mes = date_trunc('month', b.d_seguinte)
     """)
 
 
@@ -201,11 +250,17 @@ RESUMO = """
     WITH series AS (
         SELECT regra, variante, estrategia, d, retorno, giro, acoes FROM bt_mensal
         UNION ALL
-        SELECT 'normal', 'sem viés', 'Ibovespa (com dividendos)', d, retorno, NULL, NULL FROM bt_ibovespa
+        SELECT 'normal', 'sem viés', 'BOVA11 (Ibovespa, com dividendos)', d, bova11, NULL, NULL
+        FROM bt_referencias WHERE bova11 IS NOT NULL
+        UNION ALL
+        SELECT 'normal', 'sem viés', 'Selic', d, selic, NULL, NULL FROM bt_referencias WHERE selic IS NOT NULL
+    ),
+    com_selic AS (
+        SELECT s.*, r.selic FROM series AS s JOIN bt_referencias AS r USING (d) WHERE r.selic IS NOT NULL
     ),
     acumulado AS (
         SELECT *, exp(SUM(ln(1 + retorno)) OVER w) AS valor
-        FROM series
+        FROM com_selic
         WINDOW w AS (PARTITION BY regra, variante, estrategia ORDER BY d ROWS UNBOUNDED PRECEDING)
     ),
     quedas AS (
@@ -217,8 +272,7 @@ RESUMO = """
            round(100 * (exp(SUM(ln(1 + retorno)) * 12 / COUNT(*)) - 1), 1) AS retorno_ao_ano_pct,
            round(100 * stddev_samp(retorno) * sqrt(12), 1) AS volatilidade_pct,
            round(100 * MAX(queda), 1) AS maior_queda_pct,
-           round((exp(SUM(ln(1 + retorno)) * 12 / COUNT(*)) - 1) / (stddev_samp(retorno) * sqrt(12)), 2)
-               AS retorno_por_risco,
+           round(AVG(retorno - selic) * 12 / nullif(stddev_samp(retorno - selic) * sqrt(12), 0), 2) AS sharpe,
            round(100 * (exp(SUM(ln(1 + retorno))) - 1), 0) AS retorno_total_pct,
            round(AVG(acoes), 0) AS acoes_media, round(100 * AVG(giro), 0) AS giro_medio_pct
     FROM quedas
@@ -230,7 +284,8 @@ def main():
     banco = duckdb.connect(BANCO)
     if not banco.sql("SELECT * FROM duckdb_functions() WHERE function_name = 'indicadores_em'").fetchall():
         raise SystemExit("Falta a consulta indicadores_em. Rode antes: python src/montar_indicadores.py")
-    montar(banco)
+    print(f"0/6 Selic mensal do Banco Central: {baixar_selic()} meses")
+    montar(banco, reusar="--reusar" in sys.argv)
     banco.execute(f"CREATE OR REPLACE TABLE bt_resumo AS {RESUMO}")
 
     mostrar(banco, "1. Universo e tamanho das carteiras (versão honesta: normal, sem viés), por ano", """
@@ -244,7 +299,7 @@ def main():
     """)
 
     mostrar(banco, "2. Resultado (normal, sem viés), retornos só de preço, depois dos custos", """
-        SELECT estrategia, meses, retorno_ao_ano_pct, volatilidade_pct, maior_queda_pct, retorno_por_risco,
+        SELECT estrategia, meses, retorno_ao_ano_pct, volatilidade_pct, maior_queda_pct, sharpe,
                retorno_total_pct, acoes_media, giro_medio_pct
         FROM bt_resumo WHERE regra = 'normal' AND variante = 'sem viés'
         ORDER BY retorno_ao_ano_pct DESC
@@ -260,8 +315,10 @@ def main():
                    AS universo_igual,
                round(100 * (exp(SUM(ln(1 + retorno))
                      FILTER (WHERE estrategia = 'universo (peso por valor de mercado)')) - 1), 1) AS universo_valor,
-               (SELECT round(100 * (exp(SUM(ln(1 + i.retorno))) - 1), 1) FROM bt_ibovespa AS i
-                WHERE year(i.d_seguinte) = year(m.d_seguinte)) AS ibovespa
+               (SELECT round(100 * (exp(SUM(ln(1 + r.bova11))) - 1), 1) FROM bt_referencias AS r
+                WHERE year(r.d_seguinte) = year(m.d_seguinte)) AS bova11,
+               (SELECT round(100 * (exp(SUM(ln(1 + r.selic))) - 1), 1) FROM bt_referencias AS r
+                WHERE year(r.d_seguinte) = year(m.d_seguinte)) AS selic
         FROM bt_mensal AS m WHERE regra = 'normal' AND variante = 'sem viés'
         GROUP BY ano ORDER BY ano
     """)
@@ -278,25 +335,45 @@ def main():
                round(MAX(retorno_ao_ano_pct) FILTER (WHERE regra = 'normal' AND variante = 'sem viés')
                      - MAX(retorno_ao_ano_pct) FILTER (WHERE regra = 'conservadora' AND variante = 'sem viés'), 1)
                    AS efeito_correcoes
-        FROM bt_resumo WHERE estrategia NOT LIKE 'Ibovespa%'
+        FROM bt_resumo WHERE estrategia NOT LIKE 'BOVA11%' AND estrategia <> 'Selic'
         GROUP BY estrategia ORDER BY estrategia
     """)
 
-    mostrar(banco, "5. Auditoria: os 10 maiores retornos mensais de ações do universo (procurar erro de dado)", """
-        SELECT left(b.empresa, 28) AS empresa, r.d, r.classe, r.preco_inicio, r.preco_fim, r.data_fim,
-               round(r.fator_eventos, 4) AS fator_eventos, round(100 * r.retorno, 1) AS retorno_pct
-        FROM bt_retornos AS r
-        JOIN bt_base AS b ON b.regra = 'normal' AND b.d = r.d AND b.cnpj = r.cnpj
-        WHERE b.alerta IS NULL AND b.volume_medio_diario >= 1e6
-        ORDER BY abs(r.retorno) DESC LIMIT 10
+    mostrar(banco, "5. Auditoria: os 15 maiores retornos mensais e o maior salto de um pregão para o outro no mês", f"""
+        WITH maiores AS (
+            SELECT r.*, b.empresa
+            FROM bt_retornos AS r
+            JOIN bt_base AS b ON b.regra = 'normal' AND b.d = r.d AND b.cnpj = r.cnpj
+            WHERE b.alerta IS NULL AND b.volume_medio_diario >= {VOLUME_MINIMO}
+            ORDER BY abs(r.retorno) DESC LIMIT 15
+        ),
+        diarios AS (
+            SELECT m.d, m.cnpj, pc.data, pc.ticker, pc.preco, pc.distribuicao,
+                   pc.preco / lag(pc.preco) OVER w AS salto, lag(pc.distribuicao) OVER w AS distribuicao_anterior,
+                   lag(pc.ticker) OVER w AS ticker_anterior
+            FROM maiores AS m
+            JOIN precos_classe AS pc ON pc.cnpj = m.cnpj AND pc.classe = m.classe
+                 AND pc.data >= m.d AND pc.data <= m.d_seguinte
+            WINDOW w AS (PARTITION BY m.d, m.cnpj ORDER BY pc.data)
+        ),
+        pior_dia AS (
+            SELECT * FROM diarios WHERE salto IS NOT NULL
+            QUALIFY row_number() OVER (PARTITION BY d, cnpj ORDER BY abs(ln(salto)) DESC) = 1
+        )
+        SELECT left(m.empresa, 26) AS empresa, m.d, round(100 * m.retorno, 1) AS retorno_pct,
+               round(m.fator_eventos, 3) AS fator_eventos, p.data AS dia_do_salto,
+               round(p.salto, 3) AS salto, p.distribuicao_anterior || '->' || p.distribuicao AS distribuicao,
+               p.ticker_anterior || '->' || p.ticker AS ticker
+        FROM maiores AS m LEFT JOIN pior_dia AS p USING (d, cnpj)
+        ORDER BY abs(m.retorno) DESC
     """)
 
-    mostrar(banco, "6. Quantas ações do universo pararam de negociar durante o mês (ficaram com o último preço)", """
+    mostrar(banco, "6. Quantas ações do universo pararam de negociar durante o mês (ficaram com o último preço)", f"""
         SELECT year(r.d) AS ano, COUNT(*) FILTER (WHERE r.data_fim IS NULL OR r.data_fim < r.d_seguinte - 10)
                    AS pararam, COUNT(*) AS acoes_mes
         FROM bt_retornos AS r
         JOIN bt_base AS b ON b.regra = 'normal' AND b.d = r.d AND b.cnpj = r.cnpj
-        WHERE b.alerta IS NULL AND b.volume_medio_diario >= 1e6
+        WHERE b.alerta IS NULL AND b.volume_medio_diario >= {VOLUME_MINIMO}
         GROUP BY ano ORDER BY ano
     """)
 
@@ -311,7 +388,7 @@ def main():
     """)
 
     banco.close()
-    print(f"\nTabelas bt_datas, bt_base, bt_retornos, bt_carteiras, bt_mensal, bt_ibovespa e bt_resumo salvas em {BANCO}")
+    print(f"\nTabelas bt_datas, bt_base, bt_retornos, bt_carteiras, bt_mensal, bt_referencias e bt_resumo salvas em {BANCO}")
     print("Projeto de estudo: resultado passado não garante resultado futuro e nada aqui é recomendação.")
 
 
