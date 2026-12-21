@@ -1,0 +1,270 @@
+"""Fase 5, etapa 4: valor de mercado e indicadores de cada empresa em qualquer data, sem olhar o futuro.
+
+1. Ponte completa empresa <-> ação (tabela acoes). O formulário cadastral (FCA) não traz todos os códigos:
+   faltavam, por exemplo, VALE5, CSNA3 e AMBV4. O código ISIN de cada papel na B3 (ex.: BRVALEACNPA3) tem,
+   nas posições 3 a 6, o código do emissor (VALE). Se um papel da ponte do FCA tem esse emissor, os outros
+   papéis do mesmo emissor são da mesma empresa (desde que o emissor aponte para um único CNPJ).
+
+2. Preço por classe (tabela precos_classe): para cada empresa, dia e classe (ON ou PN), o fechamento do
+   papel mais negociado do dia.
+
+3. Número de ações em circulação (tabela acoes_em_circulacao): total menos tesouraria, por balanço.
+   A investigação da etapa anterior mostrou que a unidade (ações ou milhares de ações) NÃO segue a escala do
+   balanço. A regra adotada, para cada balanço:
+     - calcula o P/VP no fim do período nas duas hipóteses; como elas diferem 1.000 vezes e a faixa
+       plausível (0,1 a 20) cobre só 200 vezes, no máximo uma cai na faixa: essa é a unidade do balanço;
+     - se nenhuma cai, usa a unidade mais comum da própria empresa nos outros balanços;
+     - se a empresa não tem nenhum balanço decidido, o balanço fica sem número de ações.
+   É uma decisão sobre o formato do dado (mil ou unidade), não sobre o seu valor.
+
+4. A consulta indicadores_em(data, regra): para cada empresa conhecida na data (Fase 4) com ação negociada
+   nos 10 dias anteriores: valor de mercado, liquidez e os indicadores
+     P/L = valor de mercado / lucro 12m        P/VP = valor de mercado / patrimônio líquido
+     EV/EBIT = (valor de mercado + dívida líquida) / EBIT 12m
+     ROE = lucro 12m / patrimônio líquido       margens EBIT e líquida = EBIT ou lucro / receita 12m
+     dívida líquida / patrimônio = (empréstimos de curto e longo prazo - caixa) / patrimônio
+   Os múltiplos só são calculados com denominador positivo (P/L de empresa com prejuízo não faz sentido).
+
+5. Teste "não olhar o futuro": remonta a Fase 4 e os preços só com o que existia em cada data e compara.
+
+Uso:
+    python src/montar_indicadores.py
+"""
+import duckdb
+
+from montar_point_in_time import DATAS_TESTE, montar as montar_point_in_time
+
+BANCO = "data/fundamentos.duckdb"
+FAIXA_PVP = (0.1, 20)
+DIAS_PRECO = 10     # o preço vale se o último negócio foi há no máximo 10 dias
+DIAS_LIQUIDEZ = 30  # janela do volume médio diário
+
+TABELAS = [
+    """
+    CREATE OR REPLACE TABLE acoes AS
+    WITH papeis AS (
+        SELECT ticker, any_value(substr(isin, 3, 4)) AS emissor, MIN(data) AS primeiro_pregao,
+               MAX(data) AS ultimo_pregao, COUNT(*) AS pregoes
+        FROM cotacoes GROUP BY ticker
+    ),
+    fca AS (SELECT cnpj, ticker, 'FCA' AS fonte FROM acoes_negociadas),
+    emissores AS (
+        SELECT p.emissor, any_value(f.cnpj) AS cnpj, COUNT(DISTINCT f.cnpj) AS cnpjs
+        FROM fca AS f JOIN papeis AS p USING (ticker) GROUP BY p.emissor
+    ),
+    pelo_emissor AS (
+        SELECT e.cnpj, p.ticker, 'emissor do ISIN' AS fonte
+        FROM papeis AS p JOIN emissores AS e USING (emissor)
+        WHERE e.cnpjs = 1 AND p.ticker NOT IN (SELECT ticker FROM fca)
+    )
+    SELECT u.cnpj, u.ticker, u.fonte, p.emissor,
+           CASE WHEN regexp_extract(u.ticker, '([0-9]+)$', 1) = '3' THEN 'ON'
+                WHEN regexp_extract(u.ticker, '([0-9]+)$', 1) IN ('4', '5', '6', '7', '8') THEN 'PN'
+                WHEN regexp_extract(u.ticker, '([0-9]+)$', 1) = '11' THEN 'UNIT'
+                ELSE 'OUTRA' END AS classe,
+           p.primeiro_pregao, p.ultimo_pregao, p.pregoes
+    FROM (SELECT * FROM fca UNION ALL SELECT * FROM pelo_emissor) AS u
+    JOIN papeis AS p USING (ticker)
+    """,
+    """
+    CREATE OR REPLACE TABLE precos_classe AS
+    SELECT a.cnpj, c.data, a.classe,
+           arg_max(c.preco_fechamento, c.volume) AS preco, SUM(c.volume) AS volume
+    FROM acoes AS a JOIN cotacoes AS c USING (ticker)
+    WHERE a.classe IN ('ON', 'PN')
+    GROUP BY ALL
+    """,
+    f"""
+    CREATE OR REPLACE TABLE acoes_em_circulacao AS
+    WITH base AS (
+        SELECT q.tipo, q.cnpj, q.data_referencia, q.escala, d.disp_normal, d.disp_conservadora,
+               greatest(coalesce(q.ordinarias, 0) - coalesce(q.ordinarias_tesouraria, 0), 0) AS on_informadas,
+               greatest(coalesce(q.preferenciais, 0) - coalesce(q.preferenciais_tesouraria, 0), 0) AS pn_informadas,
+               s.patrimonio_liquido
+        FROM quantidade_acoes AS q
+        JOIN disponibilidade AS d USING (tipo, cnpj, data_referencia)
+        LEFT JOIN saldos AS s USING (tipo, cnpj, data_referencia)
+    ),
+    com_preco AS (
+        SELECT b.*,
+               (SELECT arg_max(p.preco, p.data) FROM precos_classe AS p
+                WHERE p.cnpj = b.cnpj AND p.classe = 'ON'
+                  AND p.data BETWEEN b.data_referencia - INTERVAL {DIAS_PRECO} DAY AND b.data_referencia) AS preco_on,
+               (SELECT arg_max(p.preco, p.data) FROM precos_classe AS p
+                WHERE p.cnpj = b.cnpj AND p.classe = 'PN'
+                  AND p.data BETWEEN b.data_referencia - INTERVAL {DIAS_PRECO} DAY AND b.data_referencia) AS preco_pn
+        FROM base AS b
+    ),
+    teste AS (
+        SELECT *,
+               (on_informadas * coalesce(preco_on, preco_pn) + pn_informadas * coalesce(preco_pn, preco_on))
+                   / nullif(patrimonio_liquido, 0) AS pvp_se_unidades
+        FROM com_preco
+    ),
+    por_balanco AS (
+        SELECT *,
+               CASE WHEN patrimonio_liquido > 0 AND pvp_se_unidades BETWEEN {FAIXA_PVP[0]} AND {FAIXA_PVP[1]} THEN 1
+                    WHEN patrimonio_liquido > 0 AND pvp_se_unidades * 1000 BETWEEN {FAIXA_PVP[0]} AND {FAIXA_PVP[1]} THEN 1000
+               END AS fator_balanco
+        FROM teste
+    ),
+    por_empresa AS (
+        SELECT cnpj, mode(fator_balanco) AS fator_empresa FROM por_balanco
+        WHERE fator_balanco IS NOT NULL GROUP BY cnpj
+    )
+    SELECT b.tipo, b.cnpj, b.data_referencia, b.disp_normal, b.disp_conservadora, b.escala,
+           b.on_informadas, b.pn_informadas, b.pvp_se_unidades,
+           coalesce(b.fator_balanco, e.fator_empresa) AS fator,
+           CASE WHEN b.fator_balanco IS NOT NULL THEN 'P/VP do balanço'
+                WHEN e.fator_empresa IS NOT NULL THEN 'unidade mais comum da empresa' END AS origem_fator,
+           b.on_informadas * coalesce(b.fator_balanco, e.fator_empresa) AS acoes_on,
+           b.pn_informadas * coalesce(b.fator_balanco, e.fator_empresa) AS acoes_pn
+    FROM por_balanco AS b
+    LEFT JOIN por_empresa AS e USING (cnpj)
+    """,
+]
+
+# A consulta, em qualquer esquema ({e}): usa conhecido_em, precos_classe e acoes_em_circulacao do esquema.
+CONSULTA = f"""
+    CREATE OR REPLACE MACRO {{e}}.indicadores_em(data_corte, regra) AS TABLE
+    WITH k AS (SELECT * FROM {{e}}.conhecido_em(data_corte, regra)),
+    quantidade AS (
+        SELECT * FROM {{e}}.acoes_em_circulacao
+        WHERE fator IS NOT NULL
+          AND (CASE WHEN regra = 'conservadora' THEN disp_conservadora ELSE disp_normal END) <= data_corte
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY cnpj ORDER BY data_referencia DESC, tipo) = 1
+    ),
+    precos AS (
+        SELECT cnpj, classe, arg_max(preco, data) AS preco
+        FROM {{e}}.precos_classe
+        WHERE data <= data_corte AND data > CAST(data_corte AS DATE) - INTERVAL {DIAS_PRECO} DAY
+        GROUP BY cnpj, classe
+    ),
+    liquidez AS (
+        SELECT cnpj, SUM(volume) / COUNT(DISTINCT data) AS volume_medio_diario
+        FROM {{e}}.precos_classe
+        WHERE data <= data_corte AND data > CAST(data_corte AS DATE) - INTERVAL {DIAS_LIQUIDEZ} DAY
+        GROUP BY cnpj
+    ),
+    base AS (
+        SELECT k.*, q.data_referencia AS data_acoes, q.acoes_on, q.acoes_pn,
+               pon.preco AS preco_on, ppn.preco AS preco_pn, l.volume_medio_diario,
+               q.acoes_on * coalesce(pon.preco, ppn.preco) + q.acoes_pn * coalesce(ppn.preco, pon.preco) AS valor_mercado,
+               coalesce(k.emprestimos_cp, 0) + coalesce(k.emprestimos_lp, 0) - coalesce(k.caixa, 0) AS divida_liquida
+        FROM k
+        JOIN quantidade AS q USING (cnpj)
+        LEFT JOIN precos AS pon ON pon.cnpj = k.cnpj AND pon.classe = 'ON'
+        LEFT JOIN precos AS ppn ON ppn.cnpj = k.cnpj AND ppn.classe = 'PN'
+        LEFT JOIN liquidez AS l ON l.cnpj = k.cnpj
+        WHERE coalesce(pon.preco, ppn.preco) IS NOT NULL
+    )
+    SELECT *,
+           CASE WHEN lucro_12m > 0 THEN valor_mercado / lucro_12m END AS pl,
+           CASE WHEN patrimonio_liquido > 0 THEN valor_mercado / patrimonio_liquido END AS pvp,
+           CASE WHEN ebit_12m > 0 THEN (valor_mercado + divida_liquida) / ebit_12m END AS ev_ebit,
+           CASE WHEN patrimonio_liquido > 0 THEN lucro_12m / patrimonio_liquido END AS roe,
+           CASE WHEN receita_12m > 0 THEN ebit_12m / receita_12m END AS margem_ebit,
+           CASE WHEN receita_12m > 0 THEN lucro_12m / receita_12m END AS margem_liquida,
+           CASE WHEN patrimonio_liquido > 0 THEN divida_liquida / patrimonio_liquido END AS divida_liquida_pl
+    FROM base
+"""
+
+
+def mostrar(banco, titulo, sql):
+    print(f"\n=== {titulo} ===")
+    print(banco.sql(sql))
+
+
+def teste_nao_olhar_futuro(banco):
+    """Remonta a Fase 4 e os preços só com o que existia em cada data e compara os indicadores."""
+    print("\n=== Teste: não olhar o futuro ===")
+    falhas = 0
+    for regra, coluna in [("normal", "b.data_primeira_versao"), ("conservadora", "b.data_ultima_versao")]:
+        for data in DATAS_TESTE:
+            banco.execute("CREATE SCHEMA IF NOT EXISTS teste")
+            montar_point_in_time(banco, "teste", filtro=f"AND {coluna} <= DATE '{data}'")
+            banco.execute(f"CREATE TABLE teste.precos_classe AS SELECT * FROM main.precos_classe WHERE data <= DATE '{data}'")
+            disp = "disp_conservadora" if regra == "conservadora" else "disp_normal"
+            banco.execute(f"CREATE TABLE teste.acoes_em_circulacao AS SELECT * FROM main.acoes_em_circulacao "
+                          f"WHERE {disp} <= DATE '{data}'")
+            banco.execute(CONSULTA.format(e="teste"))
+            diferencas = banco.sql(f"""
+                SELECT COUNT(*) FROM (
+                    (SELECT * FROM main.indicadores_em(DATE '{data}', '{regra}')
+                     EXCEPT ALL SELECT * FROM teste.indicadores_em(DATE '{data}', '{regra}'))
+                    UNION ALL
+                    (SELECT * FROM teste.indicadores_em(DATE '{data}', '{regra}')
+                     EXCEPT ALL SELECT * FROM main.indicadores_em(DATE '{data}', '{regra}'))
+                )
+            """).fetchall()[0][0]
+            empresas = banco.sql(f"SELECT COUNT(*) FROM main.indicadores_em(DATE '{data}', '{regra}')").fetchall()[0][0]
+            banco.execute("DROP SCHEMA teste CASCADE")
+            falhas += diferencas > 0
+            print(f"  regra {regra:<12} em {data}: {empresas:4} empresas, "
+                  f"{'OK' if diferencas == 0 else f'FALHOU ({diferencas} linhas diferentes)'}")
+    print("Resultado do teste:", "OK" if falhas == 0 else f"{falhas} FALHAS")
+
+
+def main():
+    banco = duckdb.connect(BANCO)
+    if not banco.sql("SELECT * FROM duckdb_tables() WHERE table_name = 'quantidade_acoes'").fetchall():
+        raise SystemExit("Falta a tabela quantidade_acoes. Rode antes: python src/montar_acoes.py")
+
+    for numero, comando in enumerate(TABELAS, start=1):
+        print(f"{numero}/{len(TABELAS) + 1} Montando {comando.split('TABLE')[1].split()[0]}...")
+        banco.execute(comando)
+    print(f"{len(TABELAS) + 1}/{len(TABELAS) + 1} Criando a consulta indicadores_em...")
+    banco.execute(CONSULTA.format(e="main"))
+
+    mostrar(banco, "1. A ponte completa: códigos por origem", """
+        SELECT fonte, classe, COUNT(*) AS codigos, COUNT(DISTINCT cnpj) AS empresas
+        FROM acoes GROUP BY fonte, classe ORDER BY fonte, codigos DESC
+    """)
+
+    mostrar(banco, "2. Os mais negociados que ainda ficaram de fora", """
+        SELECT c.ticker, any_value(c.nome) AS nome, any_value(c.especificacao) AS especificacao,
+               ROUND(SUM(c.volume) / 1e9, 1) AS volume_bilhoes, MIN(year(c.data)) AS de, MAX(year(c.data)) AS ate
+        FROM cotacoes AS c WHERE c.ticker NOT IN (SELECT ticker FROM acoes)
+        GROUP BY c.ticker ORDER BY SUM(c.volume) DESC LIMIT 10
+    """)
+
+    mostrar(banco, "3. Unidade do número de ações: como foi decidida", """
+        SELECT coalesce(origem_fator, 'sem decisão') AS origem, fator, COUNT(*) AS balancos
+        FROM acoes_em_circulacao GROUP BY ALL ORDER BY balancos DESC
+    """)
+
+    mostrar(banco, "4. Embraer no fim de 2024 e de 2025", """
+        SELECT DATE '2024-12-30' AS data, round(preco_on, 2) AS preco, round(acoes_on / 1e6, 1) AS acoes_mi,
+               round(valor_mercado / 1e9, 1) AS valor_mercado_bi, round(pl, 1) AS pl, round(pvp, 2) AS pvp,
+               round(roe, 3) AS roe, round(ev_ebit, 1) AS ev_ebit
+        FROM indicadores_em(DATE '2024-12-30', 'normal') WHERE empresa ILIKE '%EMBRAER%'
+        UNION ALL
+        SELECT DATE '2025-12-30', round(preco_on, 2), round(acoes_on / 1e6, 1), round(valor_mercado / 1e9, 1),
+               round(pl, 1), round(pvp, 2), round(roe, 3), round(ev_ebit, 1)
+        FROM indicadores_em(DATE '2025-12-30', 'normal') WHERE empresa ILIKE '%EMBRAER%'
+    """)
+
+    mostrar(banco, "5. As 10 maiores empresas por valor de mercado em 30/11/2026", """
+        SELECT empresa, round(valor_mercado / 1e9, 1) AS valor_mercado_bi, round(pl, 1) AS pl,
+               round(pvp, 2) AS pvp, round(roe, 3) AS roe, round(volume_medio_diario / 1e6, 1) AS volume_dia_mi
+        FROM indicadores_em(DATE '2026-11-30', 'normal') ORDER BY valor_mercado DESC LIMIT 10
+    """)
+
+    mostrar(banco, "6. Universo e indicadores típicos (medianas) no começo de cada ano", """
+        WITH datas AS (
+            SELECT unnest(generate_series(DATE '2013-01-10', DATE '2026-01-10', INTERVAL 1 YEAR))::DATE AS d
+        )
+        SELECT year(datas.d) AS ano, COUNT(*) AS empresas, COUNT(pl) AS com_pl,
+               round(median(pl), 1) AS pl_mediano, round(median(pvp), 2) AS pvp_mediano,
+               round(median(roe), 3) AS roe_mediano, round(SUM(valor_mercado) / 1e12, 2) AS valor_total_tri
+        FROM datas, LATERAL (SELECT * FROM indicadores_em(datas.d, 'normal')) AS i
+        GROUP BY ano ORDER BY ano
+    """)
+
+    teste_nao_olhar_futuro(banco)
+    banco.close()
+    print(f"\nTabelas acoes, precos_classe, acoes_em_circulacao e a consulta indicadores_em salvas em {BANCO}")
+
+
+if __name__ == "__main__":
+    main()
