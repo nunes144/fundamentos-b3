@@ -33,7 +33,10 @@ DEMONSTRACOES = ["BPA", "BPP", "DRE", "DFC_MI", "DFC_MD"]
 
 
 def ler_demonstracoes(escopo):
-    """Trecho de SQL que lê, de uma vez, todos os arquivos de um escopo (con ou ind), de todos os anos."""
+    """Trecho de SQL que lê, de uma vez, todos os arquivos de um escopo (con ou ind), de todos os anos.
+
+    A CVM não usa aspas para delimitar os campos; uma descrição como '"Swaps" não realizados' tem aspas que
+    fazem parte do texto. Por isso quote='' e escape='': as aspas são lidas como letras comuns."""
     arquivos = [f"{PASTA}/*/*/*_cia_aberta_{d}_{escopo}_*.csv" for d in DEMONSTRACOES]
     arquivos = [padrao for padrao in arquivos if glob.glob(padrao)]   # ignora demonstrações sem arquivo
     # O balanço patrimonial é uma foto de um dia: só a DRE e o fluxo de caixa têm data de início.
@@ -54,7 +57,7 @@ def ler_demonstracoes(escopo):
             ST_CONTA_FIXA = 'S'                                                  AS conta_fixa,
             TRY_CAST(VL_CONTA AS DOUBLE) * CASE WHEN ESCALA_MOEDA = 'MIL' THEN 1000 ELSE 1 END AS valor
         FROM read_csv({arquivos}, sep=';', header=true, encoding='utf-8', all_varchar=true,
-                      filename=true, union_by_name=true)
+                      quote='', escape='', filename=true, union_by_name=true)
         WHERE ORDEM_EXERC NOT LIKE 'PEN%'
     """
 
