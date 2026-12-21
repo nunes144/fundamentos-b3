@@ -32,6 +32,11 @@
    um salto sem mudança de distribuição é notícia, não evento. O número de ações é multiplicado pelo
    inverso do salto (preço caiu à metade = ações dobraram) em todos os eventos entre a data da contagem
    e a data da consulta. Só usa preços até a data da consulta: não olha o futuro.
+   Data da contagem: no FRE, a data de entrega. No balanço (DFP/ITR), a data de referência; mas se houve
+   evento entre a data de referência e a entrega do balanço e o número de ações informado já mudou pelo
+   fator desse evento em relação ao balanço anterior (diferença de até 20%), a empresa informou o número
+   de depois do evento (caso da Magazine Luiza, desdobramento de 4 para 1 em outubro de 2020, informado no
+   balanço de 30/09/2020): a contagem passa a valer da data de entrega, e o evento não é aplicado de novo.
 
 5. A consulta indicadores_em(data, regra): para cada empresa conhecida na data (Fase 4) com ação negociada
    nos 10 dias anteriores e contagem de ações de no máximo 24 meses: valor de mercado, liquidez e os
@@ -165,17 +170,45 @@ TABELAS = [
                    PARTITION BY cnpj, fonte ORDER BY data_referencia, tipo
                    ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS fator_seguinte
         FROM por_balanco
+    ),
+    decidido AS (
+        SELECT tipo, cnpj, data_referencia, disp_normal, disp_conservadora, escala, fonte, data_contagem,
+               on_informadas, pn_informadas, pvp_se_unidades,
+               coalesce(fator_balanco, fator_anterior, fator_seguinte) AS fator,
+               CASE WHEN fonte = 'FRE' THEN 'FRE (sempre em unidades)'
+                    WHEN fator_balanco IS NOT NULL THEN 'P/VP do balanço'
+                    WHEN fator_anterior IS NOT NULL THEN 'balanço anterior da empresa'
+                    WHEN fator_seguinte IS NOT NULL THEN 'balanço seguinte da empresa' END AS origem_fator,
+               on_informadas * coalesce(fator_balanco, fator_anterior, fator_seguinte) AS acoes_on,
+               pn_informadas * coalesce(fator_balanco, fator_anterior, fator_seguinte) AS acoes_pn
+        FROM vizinhos
+    ),
+    com_anterior AS (
+        SELECT *, lag(acoes_on + acoes_pn) OVER (PARTITION BY cnpj, fonte ORDER BY data_referencia, tipo)
+                      AS total_anterior
+        FROM decidido
+    ),
+    janela AS (
+        SELECT d.tipo, d.cnpj, d.data_referencia,
+               coalesce(product(e.fator_acoes ORDER BY e.data) FILTER (WHERE e.classe = 'ON'),
+                        product(e.fator_acoes ORDER BY e.data) FILTER (WHERE e.classe = 'PN')) AS fator_janela
+        FROM decidido AS d
+        JOIN eventos AS e ON e.cnpj = d.cnpj AND e.data > d.data_referencia AND e.data <= d.disp_normal
+        WHERE d.fonte = 'DFP/ITR'
+        GROUP BY d.tipo, d.cnpj, d.data_referencia
     )
-    SELECT tipo, cnpj, data_referencia, disp_normal, disp_conservadora, escala, fonte, data_contagem,
-           on_informadas, pn_informadas, pvp_se_unidades,
-           coalesce(fator_balanco, fator_anterior, fator_seguinte) AS fator,
-           CASE WHEN fonte = 'FRE' THEN 'FRE (sempre em unidades)'
-                WHEN fator_balanco IS NOT NULL THEN 'P/VP do balanço'
-                WHEN fator_anterior IS NOT NULL THEN 'balanço anterior da empresa'
-                WHEN fator_seguinte IS NOT NULL THEN 'balanço seguinte da empresa' END AS origem_fator,
-           on_informadas * coalesce(fator_balanco, fator_anterior, fator_seguinte) AS acoes_on,
-           pn_informadas * coalesce(fator_balanco, fator_anterior, fator_seguinte) AS acoes_pn
-    FROM vizinhos
+    SELECT c.* REPLACE (
+               CASE WHEN j.fator_janela IS NOT NULL AND c.total_anterior > 0 AND c.acoes_on + c.acoes_pn > 0
+                         AND abs(ln((c.acoes_on + c.acoes_pn) / c.total_anterior / j.fator_janela)) < ln(1.2)
+                    THEN c.disp_normal ELSE c.data_contagem END AS data_contagem),
+           j.fator_janela,
+           CASE WHEN j.fator_janela IS NULL THEN NULL
+                WHEN c.total_anterior > 0 AND c.acoes_on + c.acoes_pn > 0
+                     AND abs(ln((c.acoes_on + c.acoes_pn) / c.total_anterior / j.fator_janela)) < ln(1.2)
+                THEN 'balanço já informa o número de depois do evento'
+                ELSE 'balanço informa o número de antes do evento' END AS evento_na_entrega
+    FROM com_anterior AS c
+    LEFT JOIN janela AS j USING (tipo, cnpj, data_referencia)
     """,
 ]
 
@@ -328,6 +361,11 @@ def main():
         WHERE b.empresa ILIKE 'KEPLER WEBER%' OR b.empresa ILIKE 'BCO SANTANDER (BRASIL)%'
            OR b.empresa ILIKE 'BCO AMAZONIA%' OR b.empresa ILIKE 'DEXXOS%' OR b.empresa ILIKE 'TEC TOY%'
         ORDER BY empresa, e.data
+    """)
+
+    mostrar(banco, "3d. Eventos entre a data do balanço e a sua entrega: o número informado é de antes ou de depois?", """
+        SELECT evento_na_entrega, COUNT(*) AS balancos, COUNT(DISTINCT cnpj) AS empresas
+        FROM acoes_em_circulacao WHERE evento_na_entrega IS NOT NULL GROUP BY ALL ORDER BY balancos DESC
     """)
 
     mostrar(banco, "4. Embraer no fim de 2024 e de 2025", """
