@@ -1,16 +1,21 @@
-"""Fase 5, etapa 1: baixa os preços oficiais da B3 e o cadastro das ações de cada empresa (CVM).
+"""Fase 5, etapa 1: baixa os preços oficiais da B3, o cadastro das ações de cada empresa e o formulário
+de referência (CVM).
 
-Duas fontes oficiais:
+Três fontes oficiais:
   - B3, cotações históricas (COTAHIST): um arquivo de texto por ano, com todos os negócios de cada dia
     (preço de fechamento, volume, quantidade de negócios) de todos os papéis da bolsa, desde 2010;
   - CVM, formulário cadastral (FCA): entre outras informações, os valores mobiliários de cada empresa,
-    com os códigos de negociação (EMBJ3, PETR4...). É a ponte entre o CNPJ da CVM e o código da B3.
+    com os códigos de negociação (EMBJ3, PETR4...). É a ponte entre o CNPJ da CVM e o código da B3;
+  - CVM, formulário de referência (FRE): entre outras informações, o capital social de cada empresa.
+    É a fonte candidata para o número de ações de 2010 a 2019, anos em que a tabela composicao_capital
+    das demonstrações (DFP/ITR) não existe.
 
 Como no download da CVM, os anos recentes são baixados de novo a cada execução, os antigos só se ainda
 não existirem, e o texto é padronizado em UTF-8. Cada download fica em data/cvm/registro_downloads.json.
 
 Grava: data/b3/zips/COTAHIST_A<ano>.ZIP e o texto extraído em data/b3/COTAHIST_A<ano>.TXT;
-       data/cvm/zips/fca_cia_aberta_<ano>.zip e os CSV extraídos em data/cvm/fca/<ano>/.
+       data/cvm/zips/fca_cia_aberta_<ano>.zip e os CSV extraídos em data/cvm/fca/<ano>/;
+       data/cvm/zips/fre_cia_aberta_<ano>.zip e os CSV extraídos em data/cvm/fre/<ano>/.
 
 Uso:
     python src/baixar_b3_fca.py
@@ -27,6 +32,7 @@ PASTA_B3 = "data/b3"
 PASTA_CVM = "data/cvm"
 ENDERECO_B3 = "https://bvmf.bmfbovespa.com.br/InstDados/SerHist/COTAHIST_A{ano}.ZIP"
 ENDERECO_FCA = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/FCA/DADOS/fca_cia_aberta_{ano}.zip"
+ENDERECO_FRE = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/FRE/DADOS/fre_cia_aberta_{ano}.zip"
 
 
 def padronizar_txt_utf8(pasta):
@@ -80,6 +86,12 @@ def main():
     for ano in anos:
         mensagem = baixar_ano(ENDERECO_FCA.format(ano=ano), f"{PASTA_CVM}/zips/fca_cia_aberta_{ano}.zip",
                               f"{PASTA_CVM}/fca/{ano}", ano, registro)
+        print(f"  {ano}: {mensagem}")
+
+    print("\nFormulário de referência da CVM (FRE)")
+    for ano in anos:
+        mensagem = baixar_ano(ENDERECO_FRE.format(ano=ano), f"{PASTA_CVM}/zips/fre_cia_aberta_{ano}.zip",
+                              f"{PASTA_CVM}/fre/{ano}", ano, registro)
         print(f"  {ano}: {mensagem}")
 
     print("\nPadronizando o texto para UTF-8 (só na primeira vez demora)...")
