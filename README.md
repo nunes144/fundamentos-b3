@@ -23,7 +23,7 @@ contábil. Por isso, um banco de dados.
 
 ## Regras do projeto
 
-1. **Só fonte oficial vira número:** balanços e formulários da CVM, preços da B3.
+1. **Só fonte oficial vira número:** balanços e formulários da CVM, preços da B3, Selic do Banco Central.
 2. **Nada de olhar o futuro:** toda consulta usa só o que estava público na data.
 3. **O código confere os dados:** cada carga passa por testes (ex.: ativo = passivo + patrimônio líquido).
 
@@ -36,7 +36,7 @@ contábil. Por isso, um banco de dados.
 | 3 | Conferências de qualidade dos dados | feita |
 | 4 | Consultas "point-in-time": o que se sabia em cada data | feita |
 | 5 | Indicadores (margem, ROE, endividamento) e múltiplos com os preços da B3 | feita |
-| 6 | Backtest de estratégias (valor, qualidade) sem viés de sobrevivência | |
+| 6 | Backtest de estratégias (valor, qualidade) sem viés de sobrevivência | feita |
 | 7 | Consultas e painel para o analista | |
 
 ## Fase 1: dados da CVM
@@ -261,4 +261,135 @@ que procuram números impossíveis, investigados com scripts que só leem o banc
    o outro, mas o número de ações só cai no documento seguinte. A soma da bolsa chegou a **R$ 106,8
    trilhões** em 2018. A investigação achou Kepler Weber (50:1), Santander (55:1), Banco da Amazônia
    (100:1). A correção usa um campo da B3 que separa evento de notícia: o **número de distribuição**, que
-   muda
+   muda quando a ação fica "ex" algum direito. Salto de preço acima de 25% **com** mudança de
+   distribuição é evento (de 16 a 51 por ano), e o número de ações é ajustado pelo inverso do salto. Se o
+   evento cai entre a data do balanço e a sua entrega, o código verifica se o número informado já mudou:
+   82 balanços informaram o número de antes do evento e 10 o de depois (como a Magazine Luiza, que
+   desdobrou 4 para 1 em outubro de 2020 e informou o número novo no balanço de setembro).
+6. **Contagens velhas e números impossíveis.** Número de ações com mais de 24 meses não é usado. Linhas
+   com P/VP acima de 100 recebem a coluna `alerta` (quase sempre um número errado no documento original,
+   como os 5 trilhões de ações da Ampla num FRE entregue em 2017) e ficam fora do backtest: no máximo 2 empresas por
+   ano.
+
+**Resultado: o tamanho da bolsa no tempo** (empresas com indicadores no começo de cada ano, sem as linhas
+com alerta):
+
+| Ano | Empresas | Valor de mercado total (R$ tri) | Maior empresa (R$ bi) | P/L mediano | P/VP mediano |
+|---|---|---|---|---|---|
+| 2013 | 219 | 1,93 | 261 | 13,6 | 1,43 |
+| 2015 | 225 | 1,92 | 258 | 10,1 | 1,03 |
+| 2016 | 220 | 1,62 | 268 | 8,8 | 0,71 |
+| 2018 | 252 | 3,07 | 339 | 15,4 | 1,38 |
+| 2020 | 256 | 4,60 | 408 | 17,2 | 2,06 |
+| 2021 | 292 | 5,20 | 523 | 16,6 | 1,96 |
+| 2022 | 311 | 4,14 | 406 | 8,5 | 1,47 |
+| 2024 | 298 | 4,39 | 501 | 10,6 | 1,22 |
+| 2026 | 278 | 4,49 | 414 | 8,8 | 1,05 |
+
+A curva conta a história conhecida: a bolsa encolhe na recessão de 2015 e 2016 (P/VP mediano de 0,71),
+cresce até o pico de 2021 e recua em 2022.
+
+**Conferências.**
+- Embraer em 30/12/2025: 707,7 milhões de ações em circulação a R$ 88,60, valor de mercado de
+  **R$ 62,7 bilhões**, P/L 35,3, P/VP 2,98.
+- As 10 maiores em 30/11/2026: Petrobras, Itaú, Ambev, Vale, WEG, Bradesco, Itaúsa, Axia, Vivo e Sabesp.
+- **Teste de não olhar o futuro**, agora também com preços, eventos e número de ações: **10 de 10 OK**.
+
+**Limitações conhecidas.**
+- Alguns papéis negociados ainda ficam fora da ponte (CSNA3, BPAC11, KROT3, CMIN3...): o FCA não os liga a
+  um CNPJ e o emissor do ISIN não resolve. Essas empresas não entram no backtest.
+- Logo depois de uma abertura de capital, o último balanço público é de antes da oferta, com patrimônio
+  pequeno: o P/VP fica alto até o balanço seguinte (ex.: Track & Field no começo de 2021).
+- O número de ações do FRE pode ter até 24 meses; entre a entrega e o balanço seguinte, emissões de ações
+  que não passam por um salto de preço (aumentos de capital, recompras) não aparecem.
+- Vale com P/L de 422 em novembro de 2026: a conferir com o resultado divulgado pela empresa.
+
+## Fase 6: backtest
+
+```powershell
+python src/backtest.py            # tudo (de 5 a 15 minutos, quase todo no cálculo dos indicadores)
+python src/backtest.py --reusar   # reaproveita os indicadores já calculados (1 a 3 minutos)
+```
+
+**Como funciona.** No último pregão de cada mês, de janeiro de 2013 a dezembro de 2026 (167 meses):
+
+1. a consulta `indicadores_em` da Fase 5 dá o que se sabia de cada empresa **naquele dia**;
+2. o **universo** são as empresas sem alerta e com volume médio de pelo menos R$ 1 milhão por dia (de 107
+   a 225 empresas por mês), incluindo as que depois faliram ou saíram da bolsa;
+3. cada carteira tem o **melhor quinto** do universo, com peso igual (de 17 a 41 ações):
+
+| Carteira | Critério |
+|---|---|
+| Valor | menor EV/EBIT |
+| Qualidade | maior ROE |
+| Valor + qualidade | menor soma das posições nos dois rankings (a "fórmula mágica", adaptada) |
+
+4. o retorno do mês usa o preço de fechamento da classe mais negociada, ajustado por desdobramentos e
+   grupamentos; ação que para de negociar fica com o último preço (falência entra como perda);
+5. custo de 0,5% sobre a parte da carteira trocada no mês.
+
+Referências: o universo com peso igual e com peso por valor de mercado (calculados do mesmo jeito), o
+**BOVA11** (fundo que replica o Ibovespa, cotação da B3) e a **Selic** acumulada no mês (Banco Central,
+série 4390 do SGS).
+
+**Resultado** (regra normal, sem viés, depois dos custos; carteiras e universo **só com retorno de preço**):
+
+| Carteira | Retorno ao ano | Volatilidade | Maior queda | Sharpe |
+|---|---|---|---|---|
+| Selic | 10,0% | 1,1% | 0% | — |
+| BOVA11 (Ibovespa, **com** dividendos) | 7,6% | 21,5% | 37,7% | 0,01 |
+| **Valor** | **7,1%** | 25,2% | 51,8% | 0,02 |
+| Valor + qualidade | 3,7% | 22,9% | 56,3% | −0,14 |
+| Qualidade | 2,0% | 21,1% | 40,6% | −0,25 |
+| Universo, peso por valor de mercado | 1,7% | 20,6% | 38,3% | −0,28 |
+| Universo, peso igual | 0,7% | 24,5% | 48,9% | −0,23 |
+
+**A vantagem sobre o universo é real ou sorte?** Diferença mensal contra o universo com peso igual (a
+referência certa, porque as carteiras também têm peso igual):
+
+| Carteira | Vantagem média ao ano | Estatística t | Meses ganhando | Anos ganhando |
+|---|---|---|---|---|
+| **Valor** | **+6,3 p.p.** | **2,51** | 58% | 11 de 14 |
+| Valor + qualidade | +2,5 p.p. | 1,02 | 56% | 7 de 14 |
+| Qualidade | +0,5 p.p. | 0,20 | 51% | 9 de 14 |
+
+**Os dois efeitos que motivaram o projeto** (retorno ao ano, pontos percentuais):
+
+| Carteira | Viés de sobrevivência (só empresas vivas hoje − honesta) | Correções tardias (normal − conservadora) |
+|---|---|---|
+| Valor | +0,1 | −0,4 |
+| Valor + qualidade | +1,5 | −0,5 |
+| Qualidade | +0,8 | +0,6 |
+| Universo, peso igual | +1,5 | −0,1 |
+
+**Conferências.**
+- **O universo se comporta como a bolsa de verdade, menos os dividendos:** o BOVA11 rendeu 5,9 pontos por
+  ano a mais que o universo com peso por valor de mercado (só preço), e a diferença foi positiva em 13 dos
+  14 anos. É o tamanho esperado dos dividendos no Brasil; um erro de preço, de eventos ou de número de
+  ações deixaria essa diferença errática.
+- **Auditoria dos maiores retornos mensais:** nos 15 maiores (de +111% a +292%), o maior salto de um pregão
+  para o outro foi de 2,8 vezes, sem mudança no número de distribuição. São movimentos reais (Ambipar em
+  2024, Casas Bahia em 2025, empresas em recuperação judicial), não grupamentos esquecidos.
+- Só de 0 a 12 ações por ano pararam de negociar no meio do mês.
+
+**Conclusões.**
+1. **Valor (EV/EBIT baixo) ganhou do universo por 6,3 pontos ao ano, com estatística t de 2,5**, em 11 de 14
+   anos. Qualidade sozinha (ROE) não mostrou vantagem; a combinação ficou no meio.
+2. **O viés de sobrevivência existe, mas é pequeno neste universo** (até 1,5 ponto ao ano). Duas
+   explicações prováveis, ainda não medidas: o filtro de liquidez já tira boa parte das empresas que estão
+   morrendo, e parte das saídas da bolsa é por compra, com prêmio, e não por falência.
+3. **As correções tardias dos balanços mudam menos de 1 ponto ao ano.**
+4. **De 2013 a 2026, a bolsa brasileira pagou quase o mesmo que a Selic, com muito mais risco:** o BOVA11,
+   mesmo com dividendos, rendeu 7,6% ao ano contra 10,0% da Selic.
+
+**Limitações.**
+- **Sem dividendos:** os retornos das carteiras são só de preço. A comparação com o universo é justa, mas a
+  comparação com a Selic e com o BOVA11 não é. Como as ações de valor costumam pagar mais dividendos, a
+  vantagem do valor provavelmente está subestimada.
+- **Três estratégias testadas:** com mais de um teste, a chance de uma delas parecer boa por sorte aumenta.
+  A estatística t de 2,5 do valor passa mesmo com essa correção (o limite fica perto de 2,4), mas por pouco.
+- **Uma só escolha de parâmetros** (quinto do universo, R$ 1 milhão por dia, rebalanceamento mensal, custo
+  de 0,5%): outras escolhas podem dar outros números.
+- **Execução no fechamento do dia da formação**, com o preço usado também no sinal: um investidor real
+  operaria um pouco depois.
+- Empresas fora da ponte empresa-ação (como CSN e BTG) não entram.
