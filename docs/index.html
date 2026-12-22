@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fundamentos B3: backtest honesto da bolsa brasileira</title>
+<meta name="description" content="Banco de dados point-in-time das companhias abertas do Brasil e backtest de valor e qualidade de 2013 a 2026, sem olhar o futuro e sem viés de sobrevivência.">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="dados.js"></script>
+<style>
+  :root {
+    --fundo: #f7f6f2; --papel: #ffffff; --tinta: #1d2125; --suave: #5f6670; --linha: #e3e1da;
+    --destaque: #0f5c4d; --destaque-claro: #e3efeb; --negativo: #a33b2b; --positivo: #1f7a4d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--fundo); color: var(--tinta);
+         font: 15px/1.55 "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--destaque); }
+  header.topo { background: var(--tinta); color: #fff; padding: 56px 24px 40px; }
+  header.topo .conteudo, main, nav .conteudo, footer .conteudo { max-width: 1180px; margin: 0 auto; }
+  header.topo h1 { font-size: 34px; margin: 0 0 8px; letter-spacing: -0.5px; }
+  header.topo p { color: #c9cdd2; max-width: 760px; margin: 0; font-size: 16px; }
+  .cartoes { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 28px; }
+  .cartao { background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; padding: 14px 16px; }
+  .cartao .rotulo { font-size: 12px; color: #aeb4bb; text-transform: uppercase; letter-spacing: 0.6px; }
+  .cartao .numero { font-size: 26px; font-weight: 650; margin-top: 2px; }
+  .cartao .nota { font-size: 12.5px; color: #aeb4bb; }
+  nav { position: sticky; top: 0; z-index: 5; background: var(--papel); border-bottom: 1px solid var(--linha); }
+  nav .conteudo { display: flex; gap: 22px; padding: 0 24px; overflow-x: auto; }
+  nav a { display: block; padding: 14px 0; color: var(--suave); text-decoration: none; white-space: nowrap; font-weight: 500; }
+  nav a:hover { color: var(--tinta); }
+  main { padding: 8px 24px 40px; }
+  section { background: var(--papel); border: 1px solid var(--linha); border-radius: 12px; padding: 26px 28px; margin-top: 24px; }
+  section h2 { margin: 0 0 4px; font-size: 22px; letter-spacing: -0.2px; }
+  .explica { color: var(--suave); margin: 0 0 18px; max-width: 860px; }
+  h3 { font-size: 16px; margin: 26px 0 8px; }
+  .botoes { display: inline-flex; border: 1px solid var(--linha); border-radius: 8px; overflow: hidden; margin: 4px 0 14px; flex-wrap: wrap; }
+  .botoes button { border: 0; background: var(--papel); padding: 7px 14px; font: inherit; font-size: 14px; color: var(--suave); cursor: pointer; }
+  .botoes button + button { border-left: 1px solid var(--linha); }
+  .botoes button.ativo { background: var(--destaque); color: #fff; }
+  .grafico { position: relative; height: 380px; }
+  .grafico.menor { height: 280px; }
+  .tabela { overflow-x: auto; border: 1px solid var(--linha); border-radius: 8px; }
+  .tabela.alta { max-height: 560px; overflow-y: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid var(--linha); text-align: right; white-space: nowrap; }
+  th { background: #f1efe9; color: var(--suave); font-weight: 600; position: sticky; top: 0; z-index: 1; }
+  th.ordena { cursor: pointer; user-select: none; }
+  th.ordena:hover { color: var(--tinta); }
+  td:first-child, th:first-child { text-align: left; }
+  td.texto, th.texto { text-align: left; }
+  tr:last-child td { border-bottom: 0; }
+  tr.destaque td { background: var(--destaque-claro); font-weight: 600; }
+  .pos { color: var(--positivo); } .neg { color: var(--negativo); }
+  .duas { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+  .duas > div { min-width: 0; }
+  .nota-rodape { color: var(--suave); font-size: 13px; margin-top: 8px; }
+  .aviso { background: #fbf3e4; border: 1px solid #ecd9b4; border-radius: 8px; padding: 10px 14px; font-size: 14px; margin-top: 16px; }
+  .etiqueta { display: inline-block; background: var(--destaque-claro); color: var(--destaque); border-radius: 999px;
+              padding: 1px 8px; font-size: 12px; margin-right: 4px; }
+  input[type=search], select { font: inherit; padding: 8px 12px; border: 1px solid var(--linha); border-radius: 8px;
+                                background: var(--papel); min-width: 280px; }
+  .linha-controles { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .indicadores { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 14px 0 6px; }
+  .indicador { border: 1px solid var(--linha); border-radius: 8px; padding: 10px 12px; }
+  .indicador .rotulo { font-size: 12px; color: var(--suave); }
+  .indicador .numero { font-size: 22px; font-weight: 650; }
+  ol.regras { margin: 8px 0 0; padding-left: 20px; } ol.regras li { margin: 4px 0; }
+  footer { padding: 28px 24px 48px; color: var(--suave); font-size: 13.5px; }
+  @media (max-width: 820px) { .duas { grid-template-columns: 1fr; } section { padding: 20px 16px; } header.topo h1 { font-size: 27px; } }
+</style>
+</head>
+<body>
+
+<header class="topo">
+  <div class="conteudo">
+    <h1>Fundamentos B3</h1>
+    <p>Um banco de dados com os balanços de todas as companhias abertas do Brasil desde 2010, que guarda
+      <strong>quando cada número ficou público</strong>, e um backtest de estratégias de valor e qualidade de 2013 a
+      2026 feito só com o que se sabia em cada data, incluindo as empresas que faliram ou saíram da bolsa.</p>
+    <div class="cartoes" id="cartoes"></div>
+  </div>
+</header>
+
+<nav><div class="conteudo">
+  <a href="#resultado">Resultado</a><a href="#carteira">Carteira atual</a><a href="#triagem">Triagem</a>
+  <a href="#empresa">Empresa</a><a href="#metodo">Método e limitações</a>
+</div></nav>
+
+<main>
+
+<section id="resultado">
+  <h2>Resultado do backtest</h2>
+  <p class="explica">Todo fim de mês, as empresas com pelo menos R$ 1 milhão negociado por dia são ordenadas por
+    EV/EBIT (valor), por ROE (qualidade) ou pelos dois; a carteira fica com o melhor quinto, com peso igual, até o
+    fim do mês seguinte. Retornos depois de 0,5% de custo sobre a parte trocada. Escala logarítmica: a mesma
+    inclinação é o mesmo retorno percentual.</p>
+  <div class="botoes" id="botoes-medida">
+    <button data-medida="retorno" class="ativo">Com dividendos</button>
+    <button data-medida="retorno_preco">Só preço</button>
+  </div>
+  <div class="grafico"><canvas id="grafico-curvas"></canvas></div>
+
+  <h3>Resumo</h3>
+  <div class="tabela"><table id="tabela-resumo"></table></div>
+
+  <div class="duas">
+    <div>
+      <h3>A vantagem sobre o universo é real ou sorte?</h3>
+      <div class="tabela"><table id="tabela-vantagem"></table></div>
+      <p class="nota-rodape">Diferença mensal contra o universo com peso igual (com dividendos). Estatística t acima
+        de 2: é difícil que a vantagem seja só sorte.</p>
+    </div>
+    <div>
+      <h3>Os dois efeitos que o projeto mede</h3>
+      <div class="tabela"><table id="tabela-efeitos"></table></div>
+      <p class="nota-rodape">Viés de sobrevivência: o universo só com as empresas vivas hoje, menos a versão honesta.
+        Correções tardias: a 1ª versão de cada balanço, menos a versão corrigida. Em pontos de retorno ao ano.</p>
+    </div>
+  </div>
+
+  <h3>Retorno em cada ano (%, com dividendos)</h3>
+  <div class="tabela"><table id="tabela-anual"></table></div>
+</section>
+
+<section id="carteira">
+  <h2>Carteira atual</h2>
+  <p class="explica" id="explica-carteira"></p>
+  <div class="botoes" id="botoes-carteira">
+    <button data-carteira="valor" class="ativo">Valor</button>
+    <button data-carteira="valor + qualidade">Valor + qualidade</button>
+    <button data-carteira="qualidade">Qualidade</button>
+  </div>
+  <p class="nota-rodape" id="motivo-carteira"></p>
+  <div class="tabela"><table id="tabela-carteira"></table></div>
+  <h3>O que mudou em relação ao mês anterior</h3>
+  <div id="mudancas-carteira"></div>
+  <div class="aviso">Resultado passado não garante resultado futuro. A carteira é a saída de uma regra testada no
+    passado, não uma recomendação: quem decide é o analista.</div>
+</section>
+
+<section id="triagem">
+  <h2>Triagem</h2>
+  <p class="explica" id="explica-triagem"></p>
+  <div class="linha-controles">
+    <input type="search" id="busca-triagem" placeholder="Buscar empresa">
+    <label><input type="checkbox" id="so-carteiras"> Só as que entram em alguma carteira</label>
+  </div>
+  <div class="tabela alta"><table id="tabela-triagem"></table></div>
+  <p class="nota-rodape">Clique no nome de uma coluna para ordenar. Clique numa empresa para abrir a ficha.</p>
+</section>
+
+<section id="empresa">
+  <h2>Ficha da empresa</h2>
+  <p class="explica">Cada ponto do histórico usa só o que estava público naquele dia: o último balanço divulgado e o
+    número de ações conhecido, ajustado por desdobramentos e grupamentos.</p>
+  <div class="linha-controles"><select id="escolha-empresa"></select></div>
+  <div id="ficha-cabecalho"></div>
+  <div class="indicadores" id="ficha-indicadores"></div>
+  <div class="botoes" id="botoes-indicador">
+    <button data-indicador="valor_mercado_bi" class="ativo">Valor de mercado (R$ bi)</button>
+    <button data-indicador="pl">P/L</button><button data-indicador="pvp">P/VP</button>
+    <button data-indicador="ev_ebit">EV/EBIT</button><button data-indicador="roe_pct">ROE (%)</button>
+  </div>
+  <div class="grafico menor"><canvas id="grafico-ficha"></canvas></div>
+  <div class="duas">
+    <div><h3>Dividendos e JCP pagos</h3><div class="tabela"><table id="tabela-dividendos"></table></div>
+      <p class="nota-rodape">Da demonstração dos fluxos de caixa. Rendimento: pago no ano ÷ valor de mercado no começo do ano.</p></div>
+    <div><h3>Passagens pelas carteiras do backtest</h3><div id="ficha-carteiras"></div></div>
+  </div>
+</section>
+
+<section id="metodo">
+  <h2>Método e limitações</h2>
+  <div class="duas">
+    <div>
+      <h3>Regras do projeto</h3>
+      <ol class="regras">
+        <li><strong>Só fonte oficial vira número:</strong> balanços e formulários da CVM, cotações da B3, Selic do Banco Central.</li>
+        <li><strong>Nada de olhar o futuro:</strong> cada número vale a partir da data em que foi divulgado. Um teste
+          automático remonta o banco só com o que existia em cada data e confere que a resposta é idêntica.</li>
+        <li><strong>O código confere os dados:</strong> auditorias procuram números impossíveis; cada erro achado
+          (unidades trocadas, grupamentos, contagens de antes do IPO) virou uma regra explicada no código.</li>
+      </ol>
+      <h3>Dados</h3>
+      <p class="nota-rodape" style="font-size:14px">Balanços (DFP e ITR), formulário de referência e cadastro: CVM, Portal
+        de Dados Abertos. Preços, volumes e eventos: B3, cotações históricas. Dividendos e JCP: demonstração dos fluxos
+        de caixa. Selic: Banco Central, série 4390.</p>
+    </div>
+    <div>
+      <h3>Limitações</h3>
+      <ul class="regras">
+        <li>A CVM guarda só a versão mais recente dos números de cada balanço; a data de cada versão é conhecida.</li>
+        <li>Dividendos entram na data de pagamento, não na data "ex": mês a mês há erro, que se compensa ao longo dos anos.</li>
+        <li>Uma só escolha de parâmetros (quinto do universo, R$ 1 milhão por dia, rebalanceamento mensal, 0,5% de custo).</li>
+        <li>Três estratégias testadas: a chance de uma parecer boa por sorte aumenta (o limite da estatística t fica perto de 2,4).</li>
+        <li>Alguns papéis não se ligam a um CNPJ nos dados abertos (ex.: CSN, BTG) e ficam de fora.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer><div class="conteudo">
+  <p>Projeto de estudo de Lucas Nunes dos Santos. Nada aqui é recomendação de investimento.
+    Código e documentação: <a href="https://github.com/nunes144/fundamentos-b3">github.com/nunes144/fundamentos-b3</a>.
+    <span id="gerado-em"></span></p>
+</div></footer>
+
+<script>
+const D = window.DADOS;
+const NF = (casas) => new Intl.NumberFormat("pt-BR", { minimumFractionDigits: casas, maximumFractionDigits: casas });
+function num(v, casas = 1, sufixo = "") { return v === null || v === undefined || Number.isNaN(v) ? "—" : NF(casas).format(v) + sufixo; }
+function pct(v, casas = 1) { return num(v, casas, "%"); }
+function sinal(v, casas = 1) { return v === null || v === undefined ? "—" : (v > 0 ? "+" : "") + num(v, casas); }
+function classe(v) { return v === null || v === undefined ? "" : (v > 0 ? "pos" : v < 0 ? "neg" : ""); }
+function dataBr(iso) { if (!iso) return "—"; const [a, m, d] = iso.split("-"); return d ? `${d}/${m}/${a}` : `${m}/${a}`; }
+function escapa(t) { return String(t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+const ORDEM = ["valor", "valor + qualidade", "qualidade", "universo (peso igual)", "universo (peso por valor de mercado)", "BOVA11", "Selic"];
+const CORES = { "valor": "#0f5c4d", "valor + qualidade": "#3a8fb7", "qualidade": "#c0392b", "universo (peso igual)": "#e8a0a0",
+  "universo (peso por valor de mercado)": "#8e9aa6", "BOVA11": "#2b2f36", "Selic": "#e09b2d" };
+const NOMES = { "BOVA11 (Ibovespa, com dividendos)": "BOVA11 (Ibovespa)" };
+const resumoDe = (nome) => D.backtest.resumo.find(r => r.estrategia === nome);
+const vantagemDe = (nome) => D.backtest.vantagem.find(r => r.estrategia === nome);
+
+// ---------- cartões do topo ----------
+(function cartoes() {
+  const valor = resumoDe("valor"), bova = resumoDe("BOVA11 (Ibovespa, com dividendos)"), selic = resumoDe("Selic");
+  const vant = vantagemDe("valor");
+  const itens = [
+    ["Carteira valor", pct(valor?.retorno_ao_ano_pct), "ao ano, com dividendos e custos"],
+    ["BOVA11 (Ibovespa)", pct(bova?.retorno_ao_ano_pct), "ao ano, no mesmo período"],
+    ["Selic", pct(selic?.retorno_ao_ano_pct), "ao ano, sem risco"],
+    ["Vantagem do valor", sinal(vant?.vantagem_ao_ano_pct) + " p.p.", `sobre o universo; estatística t ${num(vant?.estatistica_t, 2)}`],
+    ["Dados até", dataBr(D.data_mais_recente), `${D.triagem.length} empresas no universo hoje`],
+  ];
+  document.getElementById("cartoes").innerHTML = itens.map(([r, n, nota]) =>
+    `<div class="cartao"><div class="rotulo">${r}</div><div class="numero">${n}</div><div class="nota">${nota}</div></div>`).join("");
+  document.getElementById("gerado-em").textContent = `Dados gerados em ${dataBr(D.gerado_em)}.`;
+})();
+
+// ---------- gráfico das curvas ----------
+const rotuloAno = function (valor, indice) { const r = this.getLabelForValue(valor); return r.endsWith("-01") ? r.slice(0, 4) : ""; };
+let graficoCurvas;
+function desenhaCurvas(medida) {
+  const c = D.backtest.curvas[medida];
+  const series = ORDEM.filter(n => c.series[n]).map(n => ({
+    label: n, data: c.series[n], borderColor: CORES[n], backgroundColor: CORES[n],
+    borderWidth: n === "valor" ? 2.6 : 1.6, pointRadius: 0, tension: 0.15,
+    borderDash: n === "Selic" ? [5, 4] : [] }));
+  if (graficoCurvas) graficoCurvas.destroy();
+  graficoCurvas = new Chart(document.getElementById("grafico-curvas"), {
+    type: "line", data: { labels: c.datas, datasets: series },
+    options: { maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+      plugins: { legend: { position: "bottom", labels: { boxWidth: 14, usePointStyle: false } },
+        tooltip: { callbacks: { title: (i) => dataBr(i[0].label), label: (i) => ` ${i.dataset.label}: R$ ${num(i.parsed.y, 2)}` } } },
+      scales: { x: { grid: { display: false }, ticks: { autoSkip: false, maxRotation: 0, callback: rotuloAno } },
+        y: { type: "logarithmic", title: { display: true, text: "R$ 1 investido em jan/2013" },
+          ticks: { callback: (v) => [0.5, 1, 2, 3, 4, 6, 8, 10, 15, 20].includes(+v.toFixed(2)) ? "R$ " + num(v, v < 1 ? 1 : 0) : "" } } } } });
+}
+
+function tabelaResumo(medida) {
+  const linhas = medida === "retorno" ? D.backtest.resumo : D.backtest.resumo_preco;
+  const cab = `<tr><th>Carteira</th><th>Retorno ao ano</th><th>Volatilidade</th><th>Maior queda</th><th>Sharpe</th><th>Retorno no período</th><th>Ações (média)</th><th>Giro mensal</th></tr>`;
+  document.getElementById("tabela-resumo").innerHTML = cab + linhas.map(r =>
+    `<tr class="${r.estrategia === "valor" ? "destaque" : ""}"><td>${NOMES[r.estrategia] || r.estrategia}</td><td>${pct(r.retorno_ao_ano_pct)}</td>
+     <td>${pct(r.volatilidade_pct)}</td><td>${pct(r.maior_queda_pct)}</td><td>${num(r.sharpe, 2)}</td>
+     <td>${pct(r.retorno_total_pct, 0)}</td><td>${num(r.acoes_media, 0)}</td><td>${pct(r.giro_medio_pct, 0)}</td></tr>`).join("");
+}
+
+document.querySelectorAll("#botoes-medida button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#botoes-medida button").forEach(x => x.classList.toggle("ativo", x === b));
+  desenhaCurvas(b.dataset.medida); tabelaResumo(b.dataset.medida);
+}));
+desenhaCurvas("retorno"); tabelaResumo("retorno");
+
+document.getElementById("tabela-vantagem").innerHTML =
+  `<tr><th>Carteira</th><th>Vantagem ao ano</th><th>Estatística t</th><th>Meses ganhando</th><th>Anos ganhando</th></tr>` +
+  D.backtest.vantagem.map(r => `<tr class="${r.estrategia === "valor" ? "destaque" : ""}"><td>${r.estrategia}</td>
+    <td class="${classe(r.vantagem_ao_ano_pct)}">${sinal(r.vantagem_ao_ano_pct)} p.p.</td><td>${num(r.estatistica_t, 2)}</td>
+    <td>${pct(r.pct_meses_ganhando, 0)}</td><td>${r.anos_ganhando}</td></tr>`).join("");
+
+document.getElementById("tabela-efeitos").innerHTML =
+  `<tr><th>Carteira</th><th>Versão honesta</th><th>Viés de sobrevivência</th><th>Correções tardias</th></tr>` +
+  ORDEM.map(n => D.backtest.efeitos.find(r => r.estrategia === n)).filter(Boolean).map(r =>
+    `<tr><td>${r.estrategia}</td><td>${pct(r.honesta)}</td><td>${sinal(r.efeito_vies)}</td><td>${sinal(r.efeito_correcoes)}</td></tr>`).join("");
+
+(function anual() {
+  const cols = ORDEM.filter(n => n in D.backtest.anual[0]);
+  document.getElementById("tabela-anual").innerHTML = `<tr><th>Ano</th>${cols.map(n => `<th>${n}</th>`).join("")}</tr>` +
+    D.backtest.anual.map(r => `<tr><td>${r.ano}</td>${cols.map(n =>
+      `<td class="${n === "Selic" ? "" : classe(r[n])}">${num(r[n])}</td>`).join("")}</tr>`).join("");
+})();
+
+// ---------- carteira atual ----------
+const MOTIVOS = { "valor": "as de menor EV/EBIT positivo", "valor + qualidade": "as de menor soma das posições em EV/EBIT e em ROE",
+  "qualidade": "as de maior ROE" };
+function mostraCarteira(nome) {
+  const cart = D.carteiras[nome], acoes = cart.acoes;
+  if (!acoes.length) { document.getElementById("tabela-carteira").innerHTML = "<tr><td>Sem carteira.</td></tr>"; return; }
+  const universo = acoes[0].universo;
+  document.getElementById("explica-carteira").textContent =
+    `As carteiras formadas no último pregão disponível (${dataBr(acoes[0].data)}), com peso igual entre as ações.`;
+  document.getElementById("motivo-carteira").textContent = `${acoes.length} ações. Motivo: entre as ${universo} empresas do universo, entram ${MOTIVOS[nome]} (o melhor quinto). ` +
+    `Posição 1 = a mais barata (EV/EBIT) ou a mais rentável (ROE).` + (nome === "valor" ? " ROE negativo é sinal de alerta: a empresa está barata porque dá prejuízo, o que a carteira valor + qualidade tenta evitar." : "");
+  document.getElementById("tabela-carteira").innerHTML =
+    `<tr><th>Empresa</th><th>Valor de mercado (R$ bi)</th><th>EV/EBIT</th><th>ROE</th><th>P/L</th><th>P/VP</th>
+     <th>Posição valor</th><th>Posição qualidade</th><th>Volume/dia (R$ mi)</th></tr>` +
+    acoes.map(a => `<tr><td><a href="#empresa" data-empresa="${escapa(a.empresa)}">${escapa(a.empresa)}</a></td><td>${num(a.valor_mercado_bi)}</td>
+      <td>${num(a.ev_ebit)}</td><td class="${a.roe_pct < 0 ? "neg" : ""}">${pct(a.roe_pct)}</td><td>${num(a.pl)}</td><td>${num(a.pvp, 2)}</td>
+      <td>${a.posicao_valor ?? "—"}</td><td>${a.posicao_qualidade ?? "—"}</td><td>${num(a.volume_dia_mi)}</td></tr>`).join("");
+  const m = cart.mudancas;
+  document.getElementById("mudancas-carteira").innerHTML = m.length ?
+    ["entrou", "saiu"].map(t => { const l = m.filter(x => x.mudanca === t); return l.length ?
+      `<p><strong>${t === "entrou" ? "Entraram" : "Saíram"}:</strong> ${l.map(x => escapa(x.empresa)).join(", ")}</p>` : ""; }).join("")
+    : "<p>Nada: a carteira é a mesma do mês anterior.</p>";
+}
+document.querySelectorAll("#botoes-carteira button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#botoes-carteira button").forEach(x => x.classList.toggle("ativo", x === b));
+  mostraCarteira(b.dataset.carteira);
+}));
+mostraCarteira("valor");
+
+// ---------- triagem ----------
+const cortes = {};
+[["valor", "posicao_valor"], ["qualidade", "posicao_qualidade"], ["valor + qualidade", "posicao_combinada"]].forEach(([n, col]) =>
+  cortes[n] = Math.ceil(D.triagem.filter(r => r[col] !== null).length * D.fracao));
+D.triagem.forEach(r => r.entraria_em = [["valor", "posicao_valor"], ["valor + qualidade", "posicao_combinada"], ["qualidade", "posicao_qualidade"]]
+  .filter(([n, col]) => r[col] !== null && r[col] <= cortes[n]).map(([n]) => n));
+document.getElementById("explica-triagem").textContent =
+  `As ${D.triagem.length} empresas do universo em ${dataBr(D.data_mais_recente)} (sem alerta e com pelo menos R$ 1 milhão por dia), ` +
+  `com os indicadores e a posição em cada ranking. Cada carteira fica com o melhor quinto de quem tem o indicador: ` +
+  `${cortes["valor"]} em valor, ${cortes["qualidade"]} em qualidade e ${cortes["valor + qualidade"]} em valor + qualidade.`;
+const COLUNAS_TRIAGEM = [
+  ["empresa", "Empresa", r => `<a href="#empresa" data-empresa="${escapa(r.empresa)}">${escapa(r.empresa)}</a>`, "texto"],
+  ["entraria_em", "Entra em", r => r.entraria_em.map(n => `<span class="etiqueta">${n}</span>`).join(""), "texto"],
+  ["valor_mercado_bi", "Valor de mercado (R$ bi)", r => num(r.valor_mercado_bi)],
+  ["volume_dia_mi", "Volume/dia (R$ mi)", r => num(r.volume_dia_mi)],
+  ["pl", "P/L", r => num(r.pl)], ["pvp", "P/VP", r => num(r.pvp, 2)], ["ev_ebit", "EV/EBIT", r => num(r.ev_ebit)],
+  ["roe_pct", "ROE", r => pct(r.roe_pct)], ["margem_ebit_pct", "Margem EBIT", r => pct(r.margem_ebit_pct)],
+  ["margem_liquida_pct", "Margem líquida", r => pct(r.margem_liquida_pct)], ["divida_liquida_pl", "Dív. líq./PL", r => num(r.divida_liquida_pl, 2)],
+  ["posicao_valor", "Posição valor", r => r.posicao_valor ?? "—"], ["posicao_qualidade", "Posição qualidade", r => r.posicao_qualidade ?? "—"],
+  ["posicao_combinada", "Posição valor + qualidade", r => r.posicao_combinada ?? "—"],
+  ["balanco_divulgado_em", "Balanço divulgado em", r => dataBr(r.balanco_divulgado_em)]];
+let ordemTriagem = { coluna: "posicao_combinada", sobe: true };
+function mostraTriagem() {
+  const busca = document.getElementById("busca-triagem").value.trim().toLowerCase();
+  const so = document.getElementById("so-carteiras").checked;
+  const { coluna, sobe } = ordemTriagem;
+  const linhas = D.triagem.filter(r => (!busca || r.empresa.toLowerCase().includes(busca)) && (!so || r.entraria_em.length))
+    .sort((a, b) => { const x = coluna === "entraria_em" ? -a.entraria_em.length : a[coluna], y = coluna === "entraria_em" ? -b.entraria_em.length : b[coluna];
+      if (x === null || x === undefined) return 1; if (y === null || y === undefined) return -1;
+      return (x < y ? -1 : x > y ? 1 : 0) * (sobe ? 1 : -1); });
+  document.getElementById("tabela-triagem").innerHTML =
+    `<tr>${COLUNAS_TRIAGEM.map(([c, t, , cl]) => `<th class="ordena ${cl || ""}" data-coluna="${c}">${t}${c === coluna ? (sobe ? " ▲" : " ▼") : ""}</th>`).join("")}</tr>` +
+    linhas.map(r => `<tr>${COLUNAS_TRIAGEM.map(([, , f, cl]) => `<td class="${cl || ""}">${f(r)}</td>`).join("")}</tr>`).join("");
+  document.querySelectorAll("#tabela-triagem th").forEach(th => th.addEventListener("click", () => {
+    const c = th.dataset.coluna; ordemTriagem = { coluna: c, sobe: ordemTriagem.coluna === c ? !ordemTriagem.sobe : !["valor_mercado_bi", "volume_dia_mi", "roe_pct", "margem_ebit_pct", "margem_liquida_pct"].includes(c) };
+    mostraTriagem(); }));
+}
+document.getElementById("busca-triagem").addEventListener("input", mostraTriagem);
+document.getElementById("so-carteiras").addEventListener("change", mostraTriagem);
+mostraTriagem();
+
+// ---------- ficha da empresa ----------
+const porNome = {}; Object.entries(D.fichas).forEach(([cnpj, f]) => porNome[f.empresa] = cnpj);
+const seletor = document.getElementById("escolha-empresa");
+seletor.innerHTML = Object.keys(porNome).sort((a, b) => a.localeCompare(b, "pt-BR")).map(n => `<option value="${porNome[n]}">${escapa(n)}</option>`).join("");
+let graficoFicha, indicadorFicha = "valor_mercado_bi";
+function mostraFicha(cnpj) {
+  const f = D.fichas[cnpj], t = D.triagem.find(r => r.cnpj === cnpj);
+  seletor.value = cnpj;
+  document.getElementById("ficha-cabecalho").innerHTML = `<h3 style="margin-top:6px">${escapa(f.empresa)} em ${dataBr(D.data_mais_recente)}</h3>
+    <p class="nota-rodape">Último balanço conhecido: ${dataBr(t.data_balanco)}, divulgado em ${dataBr(t.balanco_divulgado_em)}.
+    ${t.entraria_em.length ? "Está nas carteiras: " + t.entraria_em.map(n => `<span class="etiqueta">${n}</span>`).join("") : "Não está em nenhuma carteira hoje."}</p>`;
+  document.getElementById("ficha-indicadores").innerHTML = [["Valor de mercado", num(t.valor_mercado_bi, 1, " bi")], ["P/L", num(t.pl)],
+    ["P/VP", num(t.pvp, 2)], ["EV/EBIT", num(t.ev_ebit)], ["ROE", pct(t.roe_pct)], ["Margem líquida", pct(t.margem_liquida_pct)],
+    ["Dív. líq./PL", num(t.divida_liquida_pl, 2)], ["Volume por dia", num(t.volume_dia_mi, 1, " mi")]]
+    .map(([r, n]) => `<div class="indicador"><div class="rotulo">${r}</div><div class="numero">${n}</div></div>`).join("");
+  desenhaFicha(cnpj);
+  document.getElementById("tabela-dividendos").innerHTML = `<tr><th>Ano</th><th>Pago (R$ bi)</th><th>Valor no começo do ano (R$ bi)</th><th>Rendimento</th></tr>` +
+    f.dividendos.map(d => `<tr><td>${d.ano}</td><td>${num(d.pago_bi, 2)}</td><td>${num(d.valor_mercado_inicio_bi)}</td><td>${pct(d.rendimento_pct)}</td></tr>`).join("");
+  document.getElementById("ficha-carteiras").innerHTML = f.carteiras.length ?
+    `<div class="tabela"><table><tr><th>Carteira</th><th>Meses</th><th>Primeira vez</th><th>Última vez</th></tr>` +
+    f.carteiras.map(c => `<tr><td>${c.estrategia}</td><td>${c.meses}</td><td>${dataBr(c.primeira_vez)}</td><td>${dataBr(c.ultima_vez)}</td></tr>`).join("") + `</table></div>`
+    : `<p>Nunca entrou nas carteiras valor, qualidade ou valor + qualidade.</p>`;
+}
+function desenhaFicha(cnpj) {
+  const h = D.fichas[cnpj].historico;
+  if (graficoFicha) graficoFicha.destroy();
+  graficoFicha = new Chart(document.getElementById("grafico-ficha"), {
+    type: "line", data: { labels: h.data, datasets: [{ data: h[indicadorFicha], borderColor: "#0f5c4d", borderWidth: 2, pointRadius: 0, spanGaps: false, tension: 0.15 }] },
+    options: { maintainAspectRatio: false, plugins: { legend: { display: false },
+      tooltip: { callbacks: { title: (i) => dataBr(i[0].label), label: (i) => " " + num(i.parsed.y, 2) } } },
+      scales: { x: { grid: { display: false }, ticks: { autoSkip: false, maxRotation: 0, callback: rotuloAno } } } } });
+}
+document.querySelectorAll("#botoes-indicador button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#botoes-indicador button").forEach(x => x.classList.toggle("ativo", x === b));
+  indicadorFicha = b.dataset.indicador; desenhaFicha(seletor.value);
+}));
+seletor.addEventListener("change", () => mostraFicha(seletor.value));
+document.addEventListener("click", (e) => { const a = e.target.closest("a[data-empresa]");
+  if (a && porNome[a.dataset.empresa]) mostraFicha(porNome[a.dataset.empresa]); });
+mostraFicha(porNome[Object.keys(porNome).find(n => n.includes("EMBRAER"))] || Object.values(porNome)[0]);
+</script>
+</body>
+</html>
