@@ -5,6 +5,8 @@ dados oficiais da CVM e guardando **quando cada número ficou público**. Com el
 se sabia sobre cada empresa em uma data qualquer" e testar estratégias de investimento sem olhar o futuro e
 sem viés de sobrevivência.
 
+**Página com os resultados:** [nunes144.github.io/fundamentos-b3](https://nunes144.github.io/fundamentos-b3/)
+
 > Projeto de estudo. Nada aqui é recomendação de investimento.
 
 ## O problema que o projeto resolve
@@ -37,7 +39,7 @@ contábil. Por isso, um banco de dados.
 | 4 | Consultas "point-in-time": o que se sabia em cada data | feita |
 | 5 | Indicadores (margem, ROE, endividamento) e múltiplos com os preços da B3 | feita |
 | 6 | Backtest de estratégias (valor, qualidade) sem viés de sobrevivência, com dividendos | feita |
-| 7 | Consultas e painel para o analista | |
+| 7 | Painel do analista (app local) e página pública com os resultados | feita |
 
 ## Fase 1: dados da CVM
 
@@ -447,3 +449,44 @@ referência certa, porque as carteiras também têm peso igual):
 - **Execução no fechamento do dia da formação**, com o preço usado também no sinal: um investidor real
   operaria um pouco depois.
 - Empresas fora da ponte empresa-ação (como CSN e BTG) não entram.
+
+## Fase 7: painel do analista
+
+```powershell
+pip install streamlit                # uma vez
+streamlit run src/painel.py          # painel local: abre em http://localhost:8501
+python src/exportar_painel.py        # exporta os dados da página pública (docs/dados.js)
+```
+
+Duas formas de ver o banco, com **as mesmas consultas** (`src/consultas_painel.py`), para mostrarem sempre os
+mesmos números:
+
+| | Painel local (Streamlit) | Página pública (GitHub Pages) |
+|---|---|---|
+| Onde | no computador, lendo o banco direto | [nunes144.github.io/fundamentos-b3](https://nunes144.github.io/fundamentos-b3/) |
+| Datas | qualquer fim de mês desde 2013, nas duas regras de versão | a data mais recente |
+| Para quê | explorar e conferir | mostrar o projeto |
+
+As quatro partes:
+
+- **Ficha da empresa:** os indicadores na data, qual era o último balanço conhecido e quando saiu, o histórico
+  mês a mês (cada ponto só com o que se sabia naquele dia), os dividendos por ano e as passagens pelas carteiras.
+- **Triagem:** o universo da data com os indicadores e a posição de cada empresa nos rankings de valor, qualidade
+  e valor + qualidade, com o mesmo desempate do backtest, e a coluna "entra em", que diz em quais carteiras a
+  empresa estaria. No painel local, com filtro de liquidez e exportação para CSV.
+- **Backtest:** as curvas de R$ 1 investido em 2013 (com dividendos ou só preço), o resumo, a estatística t, os
+  dois efeitos e o retorno ano a ano.
+- **Carteira atual:** as carteiras valor, valor + qualidade e qualidade mais recentes, com o **motivo** de cada
+  ação (posição em EV/EBIT e em ROE) e o que entrou e saiu em relação ao mês anterior.
+
+**Por que mostrar o motivo.** O princípio do projeto é que o modelo sugere, o código confere e o analista
+decide. A carteira é a saída de uma regra, não uma recomendação, e o motivo permite questioná-la: em dezembro de
+2026, a CVC estava em 3º lugar em valor (EV/EBIT de 2,6) e em 156º de 168 em qualidade (ROE de −64%), barata
+porque dá prejuízo. É o tipo de caso que a carteira valor + qualidade tenta evitar.
+
+**Conferências.** A triagem escolhe exatamente as mesmas ações das carteiras do backtest (testado em várias
+datas), e a página pública mostra os mesmos números do README (valor com 14,2% ao ano e estatística t de 3,51).
+
+**A página pública.** O banco tem vários GB e não vai para o GitHub. `exportar_painel.py` grava em
+`docs/dados.js` só o que a página mostra (backtest, carteiras, triagem e a ficha das empresas do universo), e o
+GitHub Pages publica a pasta `docs`. Para atualizar: rodar o backtest, exportar e fazer commit de `docs/dados.js`.
